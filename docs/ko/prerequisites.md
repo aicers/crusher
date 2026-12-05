@@ -1,5 +1,13 @@
 # 설치 전 준비
 
+## 호환 서버
+
+- REview 0.82.0 이상
+- Giganto 0.39.0 이상
+
+Manager와 Giganto 모두 TLS 1.3에서 X25519MLKEM768을 지원해야 합니다.
+Crusher는 이 하이브리드 키 교환 그룹만 제안하며, 고전 키 교환으로 대체하지 않습니다.
+
 ## 필수 준비 사항
 
 - `--cert`: Crusher 인증서(PEM)

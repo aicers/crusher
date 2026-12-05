@@ -1220,18 +1220,14 @@ mod tests {
             expected_suites
         );
 
-        // Inspect the offered versions: rustls keeps the config's versions private.
-        let mut connection = rustls::quic::ClientConnection::new(
-            Arc::new(config),
-            rustls::quic::Version::V1,
-            "localhost".try_into().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+        // Inspect the configured versions over TLS: QUIC independently forbids TLS 1.2.
+        let mut connection =
+            rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
+                .unwrap();
         let mut hello = Vec::new();
-        assert!(connection.write_hs(&mut hello).is_none());
-        // Skip the handshake header, legacy version, and random.
-        let mut payload = hello.get(4 + 2 + 32..).unwrap();
+        connection.write_tls(&mut hello).unwrap();
+        // Skip the TLS record header, handshake header, legacy version, and random.
+        let mut payload = hello.get(5 + 4 + 2 + 32..).unwrap();
         take_tls_vector(&mut payload, 1); // legacy_session_id
         take_tls_vector(&mut payload, 2); // cipher_suites
         take_tls_vector(&mut payload, 1); // legacy_compression_methods
