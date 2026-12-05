@@ -1,5 +1,13 @@
 # Prerequisites
 
+## Compatible Servers
+
+- REview 0.82.0 or higher
+- Giganto 0.39.0 or higher
+
+Both the Manager and Giganto must accept X25519MLKEM768 over TLS 1.3.
+Crusher offers only this hybrid key-exchange group, with no classical fallback.
+
 ## Requirements
 
 - `--cert`: Crusher certificate (PEM)

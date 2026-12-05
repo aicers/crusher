@@ -1729,17 +1729,15 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "review-protocol"
-version = "0.37.0"
-source = "git+https://github.com/aicers/review-protocol.git?tag=0.37.0#b0268eb62d59b19622b47bf0e803d50cc369fa68"
+version = "0.41.1"
+source = "git+https://github.com/aicers/review-protocol.git?tag=0.41.1#c6988cb7202ba835c1b39fb18bc8fa2d5795b023"
 dependencies = [
- "anyhow",
  "async-trait",
  "bincode 2.0.1",
  "ipnet",
  "jiff",
  "num_enum",
  "oinq",
- "quinn",
  "rustls",
  "rustls-pemfile",
  "semver",

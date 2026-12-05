@@ -147,16 +147,29 @@ pub(crate) fn config(certs: &Certs) -> Result<Endpoint> {
     Ok(endpoint)
 }
 
+/// Builds the default TLS crypto profile for connections to our components.
+fn default_profile_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+        .cipher_suites
+        .retain(|suite| suite.version() == &rustls::version::TLS13);
+    provider
+}
+
+fn tls_client_config(certs: &Certs) -> Result<rustls::ClientConfig> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(default_profile_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(certs.ca_certs.clone())
+        .with_client_auth_cert(certs.certs.clone(), certs.key.clone_key())
+        .context("building Giganto TLS client configuration")
+}
+
 /// Builds the QUIC `ClientConfig` from the given certificates without
 /// binding a UDP socket. This is useful for validating candidate TLS
 /// material (including cert/key match-up) outside of an async runtime.
 pub(crate) fn client_config(certs: &Certs) -> Result<ClientConfig> {
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(certs.ca_certs.clone())
-    .with_client_auth_cert(certs.certs.clone(), certs.key.clone_key())?;
+    let tls_config = tls_client_config(certs)?;
 
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
@@ -410,6 +423,16 @@ mod tests {
     }
 
     fn create_server_endpoint(cert_setup: &ServerCertsSetup) -> Result<Endpoint> {
+        create_server_endpoint_with_provider(
+            cert_setup,
+            rustls::crypto::aws_lc_rs::default_provider(),
+        )
+    }
+
+    fn create_server_endpoint_with_provider(
+        cert_setup: &ServerCertsSetup,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<Endpoint> {
         let (server_bundle, server_addr) = generate_valid_server_tls_bundle_and_server_address(
             "localhost",
             &["localhost"],
@@ -424,7 +447,7 @@ mod tests {
         let server_key =
             Certs::to_private_key(server_bundle.key()).context("Failed to parse server key")?;
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(provider);
         let client_cert_verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(server_ca_certs.clone()),
             Arc::clone(&provider),
@@ -432,7 +455,7 @@ mod tests {
         .build()
         .context("Failed to build client certificate verifier")?;
         let server_crypto_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(client_cert_verifier)
             .with_single_cert(server_chain, server_key)
             .context("Failed to create server TLS config")?;
@@ -1157,16 +1180,126 @@ mod tests {
         assert!(local_addr.port() > 0, "Endpoint should be bound to a port");
     }
 
-    /// `client_config` and review-protocol's client build their TLS
-    /// configurations from this provider, so its first group is the key
-    /// exchange Crusher offers first to Giganto and the Central Manager.
     #[test]
-    fn client_provider_prefers_x25519mlkem768() {
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
+    fn giganto_tls_config_uses_default_profile() {
+        const SUPPORTED_VERSIONS: u16 = 43;
+
+        let (bundle, _) = tls_bundle_valid_fullchain();
+        let certs =
+            Certs::try_new(bundle.fullchain_cert(), bundle.key(), &bundle.ca_certs()).unwrap();
+        let config = tls_client_config(&certs).unwrap();
+        let provider = config.crypto_provider();
         assert_eq!(
-            provider.kx_groups[0].name(),
-            rustls::NamedGroup::X25519MLKEM768
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>(),
+            [rustls::NamedGroup::X25519MLKEM768]
         );
+        let stock = rustls::crypto::aws_lc_rs::default_provider();
+        let expected_suites = stock
+            .cipher_suites
+            .iter()
+            .filter(|suite| suite.version() == &rustls::version::TLS13)
+            .map(rustls::SupportedCipherSuite::suite)
+            .collect::<Vec<_>>();
+        assert!(expected_suites.contains(&rustls::CipherSuite::TLS13_AES_128_GCM_SHA256));
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .all(|suite| suite.version() == &rustls::version::TLS13)
+        );
+        assert_eq!(
+            provider
+                .cipher_suites
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect::<Vec<_>>(),
+            expected_suites
+        );
+
+        // Inspect the configured versions over TLS: QUIC independently forbids TLS 1.2.
+        let mut connection =
+            rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut hello = Vec::new();
+        connection.write_tls(&mut hello).unwrap();
+        // Skip the TLS record header, handshake header, legacy version, and random.
+        let mut payload = hello.get(5 + 4 + 2 + 32..).unwrap();
+        take_tls_vector(&mut payload, 1); // legacy_session_id
+        take_tls_vector(&mut payload, 2); // cipher_suites
+        take_tls_vector(&mut payload, 1); // legacy_compression_methods
+        let mut extensions = take_tls_vector(&mut payload, 2);
+        assert_eq!(payload, b"");
+        let mut offered_versions = None;
+        while !extensions.is_empty() {
+            let (kind, remaining) = extensions.split_at(2);
+            extensions = remaining;
+            let value = take_tls_vector(&mut extensions, 2);
+            if kind == SUPPORTED_VERSIONS.to_be_bytes() {
+                assert!(offered_versions.replace(value).is_none());
+            }
+        }
+        assert_eq!(offered_versions, Some([2, 3, 4].as_slice())); // TLS 1.3 only
+    }
+
+    fn take_tls_vector<'a>(input: &mut &'a [u8], length_bytes: usize) -> &'a [u8] {
+        let (length, remaining) = input.split_at(length_bytes);
+        let length = length
+            .iter()
+            .fold(0, |n, byte| n * 256 + usize::from(*byte));
+        let (value, remaining) = remaining.split_at(length);
+        *input = remaining;
+        value
+    }
+
+    #[tokio::test]
+    #[rstest]
+    #[case::hybrid(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768, true)]
+    #[case::classical(rustls::crypto::aws_lc_rs::kx_group::X25519, false)]
+    async fn giganto_handshake_requires_hybrid_key_exchange(
+        #[case] group: &'static dyn rustls::crypto::SupportedKxGroup,
+        #[case] should_succeed: bool,
+    ) {
+        let (bundle, setup) = tls_bundle_valid_fullchain();
+        let client = create_client_endpoint(&bundle).unwrap();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let server = create_server_endpoint_with_provider(&setup, provider).unwrap();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (client_result, server_result) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(connecting, async { server.accept().await.unwrap().await })
+        })
+        .await
+        .expect("both sides must complete or reject the QUIC handshake");
+        if should_succeed {
+            let client_connection = client_result.expect("the hybrid-only server must connect");
+            let _server_connection = server_result.expect("the hybrid-only server must accept");
+            client_connection.close(0u32.into(), &[]);
+        } else {
+            let Err(quinn::ConnectionError::ConnectionClosed(client_error)) = client_result else {
+                panic!("the classical-only server must reject the handshake: {client_result:?}");
+            };
+            let Err(quinn::ConnectionError::TransportError(server_error)) = server_result else {
+                panic!("the server must report incompatible key exchange: {server_result:?}");
+            };
+            let handshake_failure = quinn::TransportErrorCode::crypto(u8::from(
+                rustls::AlertDescription::HandshakeFailure,
+            ));
+            assert_eq!(client_error.error_code, handshake_failure);
+            assert_eq!(server_error.code, handshake_failure);
+            assert!(
+                server_error.reason.contains("NoKxGroupsInCommon"),
+                "{server_error}"
+            );
+        }
+        client.close(0u32.into(), &[]);
+        server.close(0u32.into(), &[]);
+        tokio::join!(client.wait_idle(), server.wait_idle());
     }
 
     // =========================================================================
