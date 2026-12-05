@@ -4,6 +4,17 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/aicers/crusher/compare/0.13.0...0.14.0) - 2026-12-05
+
+### Added
+
+- [**breaking**] require X25519MLKEM768 over TLS 1.3 for component connections ([#457](https://github.com/aicers/crusher/pull/457))
+- [**breaking**] announce protocol 0.54.0 to the Manager and retry crusher-side TLS failures ([#450](https://github.com/aicers/crusher/pull/450))
+
+### Other
+
+- update shared instruction blocks to 0.6.6 ([#454](https://github.com/aicers/crusher/pull/454))
+
 ## [0.13.0](https://github.com/aicers/crusher/compare/0.12.4...0.13.0) - 2026-11-28
 
 ### Added
