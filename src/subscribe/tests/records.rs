@@ -344,7 +344,7 @@ fn conn_record(
     .unwrap()
 }
 
-/// Every policy kind, found by trying each number review-protocol could use.
+/// Policy kinds with a single-byte discriminant.
 fn all_policy_kinds() -> Vec<PolicyRawEventKind> {
     (0..=u32::from(u8::MAX))
         .filter_map(|n| PolicyRawEventKind::try_from(n).ok())
@@ -379,7 +379,11 @@ fn each_network_kind_maps_to_the_stream_kind_of_the_same_name() {
                 );
                 assert_eq!(
                     e.to_string(),
-                    format!("{kind:?} is not a network raw event kind")
+                    if kind == PolicyRawEventKind::Arp {
+                        "Arp is not supported for network event counting".to_owned()
+                    } else {
+                        format!("{kind:?} is not a network raw event kind")
+                    }
                 );
             }
         }
@@ -396,6 +400,12 @@ fn non_network_kinds_are_not_converted() {
         PolicyRawEventKind::Netflow5,
         PolicyRawEventKind::Netflow9,
         PolicyRawEventKind::FileDelete,
+        PolicyRawEventKind::Arp,
+        PolicyRawEventKind::SysmonServiceStateChange,
+        PolicyRawEventKind::SysmonConfigChange,
+        PolicyRawEventKind::SysmonError,
+        PolicyRawEventKind::Amsi,
+        PolicyRawEventKind::Etw,
     ] {
         assert!(stream_record(kind).is_err(), "{kind:?}");
     }

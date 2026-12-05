@@ -575,6 +575,18 @@ Where the crate handles key material or secrets:
   design decision recorded in its pull request, as the shared rule asks,
   and an update of this section naming the module.
 
+## TLS key exchange settings
+
+1. The default profile is defined by `default_profile_provider` in
+   `src/client.rs`: X25519MLKEM768 only, with all stock aws-lc-rs TLS 1.3
+   cipher suites. The Giganto config pins TLS 1.3. Central Manager TLS is
+   defined by review-protocol's `client_config_from_pem`, not in Crusher.
+   See [Certificate verification modules](#certificate-verification-modules)
+   for the connection config paths.
+2. Clients toward external services that keep library defaults, with the
+   reason: None.
+3. Remaining exceptions: None.
+
 ## Validation
 
 - The `check` job (`ubuntu-latest`) in `.github/workflows/ci.yml` runs the

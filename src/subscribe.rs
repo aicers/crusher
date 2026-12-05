@@ -218,13 +218,14 @@ struct QueueRegistration {
 
 /// Returns the Giganto stream kind that carries the raw events of `kind`.
 ///
-/// Every network kind maps to the stream kind of the same name. The match
-/// names every kind so that a kind added to review-protocol fails to compile
-/// until it is classified here.
+/// Every supported network kind maps to the stream kind of the same name.
+/// The match names every kind so that a kind added to review-protocol fails
+/// to compile until it is classified here.
 ///
 /// # Errors
 ///
-/// Returns an error if `kind` is not a network kind.
+/// Returns an error if `kind` is not a network kind, or is `Arp`, which
+/// giganto-client cannot stream and Crusher does not count.
 pub(crate) fn stream_record(kind: PolicyRawEventKind) -> Result<RequestStreamRecord> {
     Ok(match kind {
         PolicyRawEventKind::Bootp => RequestStreamRecord::Bootp,
@@ -247,6 +248,7 @@ pub(crate) fn stream_record(kind: PolicyRawEventKind) -> Result<RequestStreamRec
         PolicyRawEventKind::Smtp => RequestStreamRecord::Smtp,
         PolicyRawEventKind::Ssh => RequestStreamRecord::Ssh,
         PolicyRawEventKind::Tls => RequestStreamRecord::Tls,
+        PolicyRawEventKind::Arp => bail!("Arp is not supported for network event counting"),
         PolicyRawEventKind::ProcessCreate
         | PolicyRawEventKind::FileCreateTime
         | PolicyRawEventKind::NetworkConnect
@@ -270,7 +272,12 @@ pub(crate) fn stream_record(kind: PolicyRawEventKind) -> Result<RequestStreamRec
         | PolicyRawEventKind::ProcessTamper
         | PolicyRawEventKind::FileDeleteDetected
         | PolicyRawEventKind::Netflow5
-        | PolicyRawEventKind::Netflow9 => {
+        | PolicyRawEventKind::Netflow9
+        | PolicyRawEventKind::SysmonServiceStateChange
+        | PolicyRawEventKind::SysmonConfigChange
+        | PolicyRawEventKind::SysmonError
+        | PolicyRawEventKind::Amsi
+        | PolicyRawEventKind::Etw => {
             bail!("{kind:?} is not a network raw event kind")
         }
     })
@@ -281,8 +288,8 @@ pub(crate) fn stream_record(kind: PolicyRawEventKind) -> Result<RequestStreamRec
 ///
 /// # Errors
 ///
-/// Returns an error if the kind is not a network kind, or if the measure sums
-/// a Conn field over another kind.
+/// Returns an error if the kind is not a supported network kind, or if the
+/// measure sums a Conn field over another kind.
 pub(crate) fn check_generation_spec(policy: &TimeSeriesGenerationPolicy) -> Result<()> {
     stream_record(policy.raw_event_kind)?;
     if let Measure::Sum(field) = policy.measure
