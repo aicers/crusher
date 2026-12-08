@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 
+use giganto_client::ingest::network::{DnsRecordData, DnsResourceRecord};
 use review_protocol::types::{ConnField, Measure, RawEventKind as PolicyRawEventKind};
 use tokio::time::{Duration, Instant};
 
@@ -80,7 +81,6 @@ pub(super) fn network_record(
         }),
         PolicyRawEventKind::Dns => record!(Dns, orig, resp, {
             query: "example.com".into(),
-            answer: vec!["192.0.2.1".into()],
             trans_id: 1,
             rtt: 1,
             qclass: 1,
@@ -90,7 +90,18 @@ pub(super) fn network_record(
             tc_flag: false,
             rd_flag: true,
             ra_flag: true,
-            ttl: vec![60],
+            ad_flag: false,
+            cd_flag: false,
+            answers: vec![DnsResourceRecord {
+                name: "example.com".into(),
+                rtype: 1,
+                class: 1,
+                ttl: 60,
+                data: DnsRecordData::Address("192.0.2.1".parse().expect("valid address")),
+            }],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
         }),
         PolicyRawEventKind::MalformedDns => record!(MalformedDns, orig, resp, {
             trans_id: 1,
@@ -127,6 +138,12 @@ pub(super) fn network_record(
             mime_types: Vec::new(),
             body: Vec::new(),
             state: String::new(),
+            request_header_names: Vec::new(),
+            accept: String::new(),
+            connection: String::new(),
+            accept_encoding: String::new(),
+            accept_language: String::new(),
+            pragma: String::new(),
         }),
         PolicyRawEventKind::Rdp => record!(Rdp, orig, resp, { cookie: "c".into() }),
         PolicyRawEventKind::Smtp => record!(Smtp, orig, resp, {
@@ -278,6 +295,13 @@ pub(super) fn network_record(
             xid: 0,
             chaddr: Vec::new(),
             src_mac: None,
+            op: 0,
+            htype: 0,
+            hops: 0,
+            flags: 0,
+            sname: String::new(),
+            file: String::new(),
+            ip_ttl: None,
         }),
         PolicyRawEventKind::Radius => record!(Radius, orig, resp, {
             id: 1,
@@ -294,6 +318,12 @@ pub(super) fn network_record(
             nas_id: Vec::new(),
             nas_port_type: 0,
             message: String::new(),
+            acct_status_type: 0,
+            framed_ip: any,
+            calling_station_id: Vec::new(),
+            called_station_id: Vec::new(),
+            nas_port_id: Vec::new(),
+            acct_session_id: Vec::new(),
         }),
         PolicyRawEventKind::Icmp => bincode::serialize(&Icmp {
             orig_addr: orig,
@@ -426,6 +456,46 @@ fn non_network_stream_kinds_are_not_decoded() {
         RequestStreamRecord::FileDelete,
     ] {
         assert!(Event::try_new(record, &bytes).is_err(), "{record:?}");
+    }
+}
+
+/// Network stream kinds giganto-client can stream but crusher does not
+/// subscribe to.
+const UNSUBSCRIBED_STREAM_KINDS: [RequestStreamRecord; 8] = [
+    RequestStreamRecord::Arp,
+    RequestStreamRecord::EndpointHostState,
+    RequestStreamRecord::TcpSyn,
+    RequestStreamRecord::Mdns,
+    RequestStreamRecord::Llmnr,
+    RequestStreamRecord::Nbns,
+    RequestStreamRecord::Ssdp,
+    RequestStreamRecord::Dhcpv6,
+];
+
+#[test]
+fn unsubscribed_stream_kinds_are_rejected_without_decoding() {
+    // Empty input fails to decode as any record, so an error that names the
+    // kind rather than a decoding failure shows none was attempted.
+    for record in UNSUBSCRIBED_STREAM_KINDS {
+        let Err(e) = Event::try_new(record, &[]) else {
+            panic!("{record:?} is rejected");
+        };
+        assert_eq!(
+            e.to_string(),
+            format!("{record:?} is not a raw event kind crusher subscribes to"),
+        );
+    }
+}
+
+#[test]
+fn no_policy_kind_maps_to_an_unsubscribed_stream_kind() {
+    for kind in all_policy_kinds() {
+        if let Ok(record) = stream_record(kind) {
+            assert!(
+                !UNSUBSCRIBED_STREAM_KINDS.contains(&record),
+                "{kind:?} maps to {record:?}"
+            );
+        }
     }
 }
 
