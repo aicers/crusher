@@ -1462,7 +1462,6 @@ mod tests {
             orig_l2_bytes: 100,
             resp_l2_bytes: 200,
             query: "example.com".to_string(),
-            answer: vec!["93.184.216.34".to_string()],
             trans_id: 12345,
             rtt: 50,
             qclass: 1,
@@ -1472,7 +1471,20 @@ mod tests {
             tc_flag: false,
             rd_flag: true,
             ra_flag: true,
-            ttl: vec![300],
+            ad_flag: false,
+            cd_flag: false,
+            answers: vec![giganto_client::ingest::network::DnsResourceRecord {
+                name: "example.com".to_string(),
+                rtype: 1,
+                class: 1,
+                ttl: 300,
+                data: giganto_client::ingest::network::DnsRecordData::Address(
+                    "93.184.216.34".parse().unwrap(),
+                ),
+            }],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
         };
         let event = Event::Dns(dns);
 
