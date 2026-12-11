@@ -4,6 +4,21 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/aicers/crusher/compare/0.13.0...0.14.0) - 2026-12-11
+
+### Added
+
+- [**breaking**] require Giganto 0.40.0 and its new record formats ([#459](https://github.com/aicers/crusher/pull/459))
+- [**breaking**] require X25519MLKEM768 over TLS 1.3 for component connections ([#457](https://github.com/aicers/crusher/pull/457))
+- [**breaking**] announce protocol 0.54.0 to the Manager and retry crusher-side TLS failures ([#450](https://github.com/aicers/crusher/pull/450))
+
+### Other
+
+- *(deps)* update Cargo.lock ([#463](https://github.com/aicers/crusher/pull/463))
+- *(deps)* update Cargo.lock to clear serde_json advisories ([#461](https://github.com/aicers/crusher/pull/461))
+- update shared instruction blocks to 0.7.0 ([#458](https://github.com/aicers/crusher/pull/458))
+- update shared instruction blocks to 0.6.6 ([#454](https://github.com/aicers/crusher/pull/454))
+
 ## [0.13.0](https://github.com/aicers/crusher/compare/0.12.4...0.13.0) - 2026-11-28
 
 ### Added
