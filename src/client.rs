@@ -8,6 +8,8 @@ use rustls::{
 };
 use tokio::time::Duration;
 
+const CRYPTO_BUFFER_SIZE: usize = 65_536;
+const INITIAL_WINDOW: u64 = 32_000;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const SERVER_RETRY_INTERVAL: u64 = 3;
 
@@ -165,17 +167,26 @@ fn tls_client_config(certs: &Certs) -> Result<rustls::ClientConfig> {
         .context("building Giganto TLS client configuration")
 }
 
+fn transport_config() -> TransportConfig {
+    let mut congestion = quinn::congestion::CubicConfig::default();
+    congestion.initial_window(INITIAL_WINDOW);
+
+    // Allow the larger ML-DSA-87 TLS flights to be reassembled and sent initially.
+    let mut transport = TransportConfig::default();
+    transport.crypto_buffer_size(CRYPTO_BUFFER_SIZE);
+    transport.congestion_controller_factory(Arc::new(congestion));
+    transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    transport
+}
+
 /// Builds the QUIC `ClientConfig` from the given certificates without
 /// binding a UDP socket. This is useful for validating candidate TLS
 /// material (including cert/key match-up) outside of an async runtime.
 pub(crate) fn client_config(certs: &Certs) -> Result<ClientConfig> {
     let tls_config = tls_client_config(certs)?;
 
-    let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
-
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_config)?));
-    config.transport_config(Arc::new(transport));
+    config.transport_config(Arc::new(transport_config()));
 
     Ok(config)
 }
@@ -1296,6 +1307,102 @@ mod tests {
                 server_error.reason.contains("NoKxGroupsInCommon"),
                 "{server_error}"
             );
+        }
+        client.close(0u32.into(), &[]);
+        server.close(0u32.into(), &[]);
+        tokio::join!(client.wait_idle(), server.wait_idle());
+    }
+
+    #[test]
+    fn quic_transport_settings() {
+        let (bundle, _) = tls_bundle_valid_fullchain();
+        let certs = Certs::try_new(bundle.fullchain_cert(), bundle.key(), &bundle.ca_certs())
+            .expect("valid test PEM material");
+        for debug in [
+            format!("{:?}", transport_config()),
+            format!(
+                "{:?}",
+                client_config(&certs).expect("valid client configuration")
+            ),
+        ] {
+            assert!(debug.contains("crypto_buffer_size: 65536,"), "{debug}");
+            assert!(debug.contains("keep_alive_interval: Some(5s)"), "{debug}");
+        }
+    }
+
+    fn tls_bundle_with_algorithm(algorithm: &'static rcgen::SignatureAlgorithm) -> TlsBundle {
+        let root_key = KeyPair::generate_for(algorithm).expect("generate root key");
+        let root = generate_params(true, "root", &[], 365)
+            .self_signed(&root_key)
+            .expect("sign root certificate");
+        let root_issuer =
+            rcgen::Issuer::from_ca_cert_pem(&root.pem(), &root_key).expect("parse root issuer");
+        let intermediate_key = KeyPair::generate_for(algorithm).expect("generate intermediate key");
+        let intermediate = generate_params(true, "intermediate", &[], 365)
+            .signed_by(&intermediate_key, &root_issuer)
+            .expect("sign intermediate certificate");
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&intermediate.pem(), &intermediate_key)
+            .expect("parse intermediate issuer");
+        let leaf_key = KeyPair::generate_for(algorithm).expect("generate leaf key");
+        let leaf = generate_params(false, "localhost", &["localhost"], 365)
+            .signed_by(&leaf_key, &issuer)
+            .expect("sign leaf certificate");
+        bundle([&leaf, &intermediate], &leaf_key, [&root])
+    }
+
+    #[tokio::test]
+    #[rstest]
+    #[case::ml_dsa_87(&rcgen::PKCS_ML_DSA_87)]
+    #[case::ecdsa(&rcgen::PKCS_ECDSA_P256_SHA256)]
+    async fn configured_endpoint_establishes_mtls(
+        #[case] algorithm: &'static rcgen::SignatureAlgorithm,
+    ) {
+        let bundle = tls_bundle_with_algorithm(algorithm);
+        assert!(bundle.key().starts_with(b"-----BEGIN PRIVATE KEY-----"));
+        let certs = Certs::try_new(bundle.fullchain_cert(), bundle.key(), &bundle.ca_certs())
+            .expect("parse chain and PKCS#8 key from PEM");
+        let client = config(&certs).expect("create production client endpoint");
+        let provider = Arc::new(default_profile_provider());
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(certs.ca_certs.clone()),
+            Arc::clone(&provider),
+        )
+        .build()
+        .expect("build mandatory client certificate verifier");
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("enable TLS 1.3")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs.certs.clone(), certs.key.clone_key())
+            .expect("configure server chain and key");
+        let mut server_config = ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls).expect("configure QUIC TLS"),
+        ));
+        server_config.transport_config(Arc::new(transport_config()));
+        let server = Endpoint::server(server_config, "[::1]:0".parse().expect("loopback address"))
+            .expect("bind test server");
+        let connecting = client
+            .connect(server.local_addr().expect("server address"), "localhost")
+            .expect("start connection");
+        let (client_result, server_result) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(connecting, async {
+                server.accept().await.expect("incoming connection").await
+            })
+        })
+        .await
+        .expect("mTLS handshake must finish within the timeout");
+        let client_connection = client_result.expect("client completes mTLS");
+        let server_connection = server_result.expect("server authenticates client certificate");
+        for connection in [&client_connection, &server_connection] {
+            let controller = connection.congestion_state();
+            assert_eq!(controller.initial_window(), 32_000);
+            assert!(controller.into_any().is::<quinn::congestion::Cubic>());
+            let chain = connection
+                .peer_identity()
+                .expect("authenticated peer certificate")
+                .downcast::<Vec<CertificateDer<'static>>>()
+                .expect("rustls peer certificate chain");
+            assert_eq!(*chain, certs.certs);
         }
         client.close(0u32.into(), &[]);
         server.close(0u32.into(), &[]);
