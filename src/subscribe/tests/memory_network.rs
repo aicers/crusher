@@ -29,9 +29,12 @@ struct Host {
     delay: Duration,
     /// Cleared when the endpoint is detached.
     attached: Arc<AtomicBool>,
+    /// The last datagram sent to the endpoint.
+    last: Option<Datagram>,
 }
 
-struct Datagram {
+#[derive(Clone)]
+pub(super) struct Datagram {
     arrives_at: Instant,
     source: SocketAddr,
     ecn: Option<EcnCodepoint>,
@@ -52,6 +55,7 @@ impl MemoryNetwork {
             inbox,
             delay,
             attached: attached.clone(),
+            last: None,
         };
         assert!(
             self.hosts().insert(addr, host).is_none(),
@@ -60,7 +64,6 @@ impl MemoryNetwork {
         let socket = MemorySocket {
             network: self.clone(),
             addr,
-            delay,
             attached,
             inbox: Mutex::new(Inbox {
                 datagrams,
@@ -83,6 +86,27 @@ impl MemoryNetwork {
         host.attached.store(false, Ordering::SeqCst);
     }
 
+    /// Sets how far the endpoint at `addr` is away from now on.
+    pub(super) fn set_delay(&self, addr: SocketAddr, delay: Duration) {
+        let mut hosts = self.hosts();
+        hosts.get_mut(&addr).expect("the address is in use").delay = delay;
+    }
+
+    /// Returns a copy of the last datagram sent to the endpoint at `addr`.
+    pub(super) fn last_datagram_to(&self, addr: SocketAddr) -> Datagram {
+        let hosts = self.hosts();
+        let host = hosts.get(&addr).expect("the address is in use");
+        host.last.clone().expect("a datagram was sent")
+    }
+
+    /// Delivers `datagram` to the endpoint at `addr` now.
+    pub(super) fn deliver(&self, addr: SocketAddr, mut datagram: Datagram) {
+        datagram.arrives_at = Instant::now();
+        let hosts = self.hosts();
+        let host = hosts.get(&addr).expect("the address is in use");
+        let _ = host.inbox.send(datagram);
+    }
+
     fn hosts(&self) -> std::sync::MutexGuard<'_, HashMap<SocketAddr, Host>> {
         self.0
             .lock()
@@ -93,7 +117,6 @@ impl MemoryNetwork {
 struct MemorySocket {
     network: MemoryNetwork,
     addr: SocketAddr,
-    delay: Duration,
     attached: Arc<AtomicBool>,
     inbox: Mutex<Inbox>,
 }
@@ -142,15 +165,19 @@ impl AsyncUdpSocket for MemorySocket {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         // A datagram that cannot be delivered is lost without an error, as on
         // a real network.
+        let mut hosts = self.network.hosts();
         if self.attached.load(Ordering::SeqCst)
-            && let Some(host) = self.network.hosts().get(&transmit.destination)
+            && let Some(delay) = hosts.get(&self.addr).map(|host| host.delay)
+            && let Some(host) = hosts.get_mut(&transmit.destination)
         {
-            let _ = host.inbox.send(Datagram {
-                arrives_at: Instant::now() + self.delay + host.delay,
+            let datagram = Datagram {
+                arrives_at: Instant::now() + delay + host.delay,
                 source: self.addr,
                 ecn: transmit.ecn,
                 contents: transmit.contents.to_vec(),
-            });
+            };
+            host.last = Some(datagram.clone());
+            let _ = host.inbox.send(datagram);
         }
         Ok(())
     }
