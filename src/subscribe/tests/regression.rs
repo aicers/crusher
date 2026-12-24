@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+use giganto_client::ingest::network::CaptureOrigin;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -135,6 +136,10 @@ fn record(kind: InputKind, event: &InputEvent) -> Vec<u8> {
             resp_pkts: 1,
             orig_l2_bytes: 0,
             resp_l2_bytes: 0,
+            continued: false,
+            orig_missed_bytes: 0,
+            resp_missed_bytes: 0,
+            origin: CaptureOrigin::default(),
         }),
         InputKind::Dns => bincode::serialize(&Dns {
             orig_addr,
@@ -164,6 +169,7 @@ fn record(kind: InputKind, event: &InputEvent) -> Vec<u8> {
             authorities: Vec::new(),
             additionals: Vec::new(),
             edns: None,
+            origin: CaptureOrigin::default(),
         }),
         InputKind::Rdp => bincode::serialize(&Rdp {
             orig_addr,
@@ -178,6 +184,7 @@ fn record(kind: InputKind, event: &InputEvent) -> Vec<u8> {
             orig_l2_bytes: 0,
             resp_l2_bytes: 0,
             cookie: String::new(),
+            origin: CaptureOrigin::default(),
         }),
         InputKind::Http => bincode::serialize(&Http {
             orig_addr,
@@ -217,6 +224,8 @@ fn record(kind: InputKind, event: &InputEvent) -> Vec<u8> {
             accept_encoding: String::new(),
             accept_language: String::new(),
             pragma: String::new(),
+            file_sha256: Vec::new(),
+            origin: CaptureOrigin::default(),
         }),
     };
     encoded.expect("a fixture record serializes")

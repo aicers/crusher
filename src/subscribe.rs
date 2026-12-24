@@ -53,7 +53,7 @@ use crate::cancellation::SHUTDOWN_TIMEOUT as SHUTDOWN_DRAIN_TIMEOUT;
 use crate::client::{self, Certs, SERVER_RETRY_INTERVAL};
 use crate::policy::{PolicyHandle, StreamPolicy};
 
-pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.40.0";
+pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.42.0";
 const TIME_SERIES_CHANNEL_SIZE: usize = 1;
 const FORCED_DRAIN_GRACE: Duration = Duration::from_secs(1);
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -396,6 +396,15 @@ impl Event {
     }
 
     /// Decodes a raw event of the stream kind `record`.
+    ///
+    /// The match names every kind so that a kind added to giganto-client fails
+    /// to compile until it is classified here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the kind, without reading `raw_event`, if
+    /// Crusher does not subscribe to `record`, or an error if `raw_event` is
+    /// not a record of that kind.
     fn try_new(record: RequestStreamRecord, raw_event: &[u8]) -> Result<Self> {
         Ok(match record {
             RequestStreamRecord::Bootp => Self::Bootp(bincode::deserialize::<Bootp>(raw_event)?),
@@ -425,7 +434,32 @@ impl Event {
             RequestStreamRecord::Log
             | RequestStreamRecord::Pcap
             | RequestStreamRecord::FileCreate
-            | RequestStreamRecord::FileDelete => {
+            | RequestStreamRecord::FileDelete
+            | RequestStreamRecord::ProcessCreate
+            | RequestStreamRecord::FileCreateTime
+            | RequestStreamRecord::NetworkConnect
+            | RequestStreamRecord::ProcessTerminate
+            | RequestStreamRecord::ImageLoad
+            | RequestStreamRecord::RegistryValueSet
+            | RequestStreamRecord::RegistryKeyRename
+            | RequestStreamRecord::FileCreateStreamHash
+            | RequestStreamRecord::PipeEvent
+            | RequestStreamRecord::DnsQuery
+            | RequestStreamRecord::ProcessTamper
+            | RequestStreamRecord::FileDeleteDetected
+            | RequestStreamRecord::DriverLoad
+            | RequestStreamRecord::CreateRemoteThread
+            | RequestStreamRecord::RawAccessRead
+            | RequestStreamRecord::ProcessAccess
+            | RequestStreamRecord::RegistryObjectAddDel
+            | RequestStreamRecord::SysmonServiceStateChange
+            | RequestStreamRecord::SysmonConfigChange
+            | RequestStreamRecord::SysmonError
+            | RequestStreamRecord::WindowsEventLog
+            | RequestStreamRecord::Journald
+            | RequestStreamRecord::Auditd
+            | RequestStreamRecord::Amsi
+            | RequestStreamRecord::EndpointVerdict => {
                 bail!("{record:?} is not a network raw event kind")
             }
             RequestStreamRecord::Arp
@@ -435,7 +469,8 @@ impl Event {
             | RequestStreamRecord::Llmnr
             | RequestStreamRecord::Nbns
             | RequestStreamRecord::Ssdp
-            | RequestStreamRecord::Dhcpv6 => {
+            | RequestStreamRecord::Dhcpv6
+            | RequestStreamRecord::Ndp => {
                 bail!("{record:?} is not a raw event kind crusher subscribes to")
             }
         })

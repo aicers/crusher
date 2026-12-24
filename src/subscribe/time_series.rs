@@ -1436,6 +1436,10 @@ mod tests {
             orig_l2_bytes: 1100,
             resp_l2_bytes: 2100,
             start_time: 0,
+            continued: false,
+            orig_missed_bytes: 0,
+            resp_missed_bytes: 0,
+            origin: giganto_client::ingest::network::CaptureOrigin::default(),
         };
         let event = Event::Conn(conn);
 
@@ -1485,6 +1489,7 @@ mod tests {
             authorities: Vec::new(),
             additionals: Vec::new(),
             edns: None,
+            origin: giganto_client::ingest::network::CaptureOrigin::default(),
         };
         let event = Event::Dns(dns);
 
@@ -1511,6 +1516,10 @@ mod tests {
             orig_l2_bytes: 110,
             resp_l2_bytes: 210,
             start_time: 0,
+            continued: false,
+            orig_missed_bytes: 0,
+            resp_missed_bytes: 0,
+            origin: giganto_client::ingest::network::CaptureOrigin::default(),
         }
     }
 
@@ -1538,6 +1547,10 @@ mod tests {
             orig_l2_bytes: 0,
             resp_l2_bytes: 0,
             start_time: 0,
+            continued: false,
+            orig_missed_bytes: 0,
+            resp_missed_bytes: 0,
+            origin: giganto_client::ingest::network::CaptureOrigin::default(),
         }
     }
 

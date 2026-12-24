@@ -17,7 +17,7 @@ use std::{
 use giganto_client::{
     connection::server_handshake,
     frame::{recv_raw, send_bytes, send_raw},
-    ingest::receive_record_header,
+    ingest::{network::CaptureOrigin, receive_record_header},
     publish::stream::StreamRequestPayload,
     publish::{receive_stream_request, send_time_series_generator_replay_end},
 };
@@ -1512,6 +1512,10 @@ fn gen_conn() -> Conn {
         resp_pkts: 511,
         orig_l2_bytes: 51235,
         resp_l2_bytes: 48203,
+        continued: false,
+        orig_missed_bytes: 0,
+        resp_missed_bytes: 0,
+        origin: CaptureOrigin::default(),
     }
 }
 
