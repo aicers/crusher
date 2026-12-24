@@ -53,7 +53,7 @@ use tracing::{info, warn};
 use crate::cancellation::CancellationCoordinator;
 #[cfg(test)]
 use crate::cancellation::SHUTDOWN_TIMEOUT as SHUTDOWN_DRAIN_TIMEOUT;
-use crate::client::{self, Certs, SERVER_RETRY_INTERVAL};
+use crate::client::{self, Certs, KEEP_ALIVE_INTERVAL, PEER_LOSS_TIMEOUT, SERVER_RETRY_INTERVAL};
 use crate::policy::{PolicyHandle, StreamPolicy};
 
 pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.42.0";
@@ -73,16 +73,6 @@ const PREVIOUS_STREAM_STORE_TIMEOUT: Duration = if cfg!(test) {
 /// hold that storing for several intervals.
 const STORE_BEFORE_RECONNECT_WARN_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(200)
-} else {
-    Duration::from_secs(10)
-};
-
-/// How long a version handshake whose answer ended early waits for the
-/// connection to close as well. A Giganto that is going away closes it right
-/// after the stream, so one still open by then stays open. Shorter in tests,
-/// which keep it open.
-const CLOSE_AFTER_STREAM_END_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
 } else {
     Duration::from_secs(10)
 };
@@ -1179,13 +1169,40 @@ async fn version_handshake(
     version: &str,
 ) -> Result<(SendStream, RecvStream), HandshakeError> {
     let result = client_handshake(conn, version).await;
-    if matches!(result, Err(HandshakeError::ConnectionClosed)) {
-        // The end of the stream can arrive ahead of the connection's close.
-        if let Ok(error) = timeout(CLOSE_AFTER_STREAM_END_TIMEOUT, conn.closed()).await {
-            return Err(HandshakeError::ConnectionLost(error));
-        }
+    if matches!(result, Err(HandshakeError::ConnectionClosed))
+        && let Some(error) = loss_after_stream_end(conn).await
+    {
+        return Err(HandshakeError::ConnectionLost(error));
     }
     result
+}
+
+/// Waits for the loss of `conn`, whose answer stream ended early, and returns
+/// it, or `None` if Giganto keeps the connection open.
+///
+/// The end of the stream can arrive ahead of the connection's close, and the
+/// close may never arrive: QUIC then reports the loss only once its idle
+/// timeout has passed. [`PEER_LOSS_TIMEOUT`] after the end of the stream, a
+/// connection is taken for open only if Giganto still sends something on it. A
+/// Giganto that is there answers the next keep-alive, so that takes two
+/// keep-alive intervals at most, plus the path's delay. One that is silent is
+/// waited for until QUIC reports its loss, which can be later still: Giganto
+/// may have gone away some time after the stream ended, and a path with a long
+/// round trip extends the idle timeout.
+async fn loss_after_stream_end(conn: &Connection) -> Option<ConnectionError> {
+    let closed = conn.closed();
+    tokio::pin!(closed);
+    if let Ok(error) = timeout(PEER_LOSS_TIMEOUT, &mut closed).await {
+        return Some(error);
+    }
+    let received = conn.stats().udp_rx.datagrams;
+    while conn.stats().udp_rx.datagrams == received {
+        if let Ok(error) = timeout(KEEP_ALIVE_INTERVAL, &mut closed).await {
+            return Some(error);
+        }
+    }
+    // What arrived last may have been the close.
+    conn.close_reason()
 }
 
 /// Returns whether an error of [`ingest_connect`] or [`publish_connect`] is a

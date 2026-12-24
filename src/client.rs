@@ -10,7 +10,17 @@ use tokio::time::Duration;
 
 const CRYPTO_BUFFER_SIZE: usize = 65_536;
 const INITIAL_WINDOW: u64 = 32_000;
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a connection stays idle before crusher asks the peer for a sign of
+/// life.
+pub(crate) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a silent peer is tolerated before the connection is lost: quinn's
+/// default, set explicitly because [`PEER_LOSS_TIMEOUT`] depends on it. A peer
+/// that announces a shorter one shortens it.
+pub(crate) const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long QUIC takes to report a peer that sends nothing more: the first
+/// keep-alive the peer leaves unanswered restarts the idle timeout. On a path
+/// whose probe timeout exceeds a third of [`MAX_IDLE_TIMEOUT`] it takes longer.
+pub(crate) const PEER_LOSS_TIMEOUT: Duration = KEEP_ALIVE_INTERVAL.saturating_add(MAX_IDLE_TIMEOUT);
 pub(crate) const SERVER_RETRY_INTERVAL: u64 = 3;
 
 /// Raw PEM-encoded TLS material used by the manager/control reconnect
@@ -176,6 +186,11 @@ fn transport_config() -> TransportConfig {
     transport.crypto_buffer_size(CRYPTO_BUFFER_SIZE);
     transport.congestion_controller_factory(Arc::new(congestion));
     transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    transport.max_idle_timeout(Some(
+        MAX_IDLE_TIMEOUT
+            .try_into()
+            .expect("the constant is far below the largest idle timeout"),
+    ));
     transport
 }
 
@@ -1327,6 +1342,8 @@ mod tests {
         ] {
             assert!(debug.contains("crypto_buffer_size: 65536,"), "{debug}");
             assert!(debug.contains("keep_alive_interval: Some(5s)"), "{debug}");
+            assert!(debug.contains("max_idle_timeout: Some(30000)"), "{debug}");
+            assert_eq!(PEER_LOSS_TIMEOUT, Duration::from_secs(5 + 30));
         }
     }
 

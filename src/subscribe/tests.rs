@@ -1,4 +1,5 @@
 mod bundle;
+mod memory_network;
 mod records;
 mod regression;
 mod version_handshake;

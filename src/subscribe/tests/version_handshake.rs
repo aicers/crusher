@@ -7,7 +7,9 @@ use giganto_client::frame::send_handshake;
 use quinn::{ApplicationClose, ConnectionClose, TransportErrorCode};
 use rstest::rstest;
 
+use super::memory_network::MemoryNetwork;
 use super::*;
+use crate::client::MAX_IDLE_TIMEOUT;
 
 /// How much of an answer Giganto sends before it goes away: the length of the
 /// answer and nothing of the answer itself.
@@ -15,6 +17,28 @@ const PARTIAL_ANSWER: [u8; 8] = 16_u64.to_le_bytes();
 
 /// The TLS alert for a certificate of an unknown authority.
 const UNKNOWN_CA_ALERT: u8 = 48;
+
+/// The address of crusher on a [`MemoryNetwork`].
+const CRUSHER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+
+/// The address of Giganto on a [`MemoryNetwork`].
+const GIGANTO_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 2);
+
+/// The one-way delay of a path whose round trip leaves the idle timeout as it
+/// is configured.
+const SHORT_DELAY: Duration = Duration::from_millis(1);
+
+/// The one-way delay of a path on which three probe timeouts, each longer than
+/// the round trip, exceed even [`PEER_LOSS_TIMEOUT`].
+const LONG_DELAY: Duration = Duration::from_secs(6);
+
+/// Shortly before the control may take a connection whose answer ended early for
+/// open, counted from the end of the answer.
+const JUST_BEFORE_DEADLINE: Duration = PEER_LOSS_TIMEOUT.saturating_sub(Duration::from_secs(1));
+
+/// How long a test on the paused clock waits for what must happen at some
+/// point. It is longer than any loss takes to be reported.
+const PAUSED_TEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Where Giganto goes away during the version handshake.
 #[derive(Clone, Copy, Debug)]
@@ -29,23 +53,39 @@ enum Loss {
 
 impl Loss {
     async fn play(self, connection: &Connection) {
-        if !matches!(self, Self::BeforeAnswer) {
-            let (mut send, mut recv) = connection.accept_bi().await.expect("version stream");
-            recv_version(&mut recv).await;
-            send.write_all(&PARTIAL_ANSWER).await.expect("partial");
-            if matches!(self, Self::InAnswer) {
+        match self {
+            Self::BeforeAnswer => {}
+            Self::InAnswer => {
+                let mut send = send_partial_answer(connection).await;
                 // The send window holds only the partial answer, so there is
                 // room for another byte once crusher has acknowledged it.
                 send.write_all(&[0]).await.expect("crusher is connected");
-            } else {
-                send.finish().expect("the stream is open");
-                // Crusher waits for the connection to close, so it is still
-                // there to acknowledge the end of the stream.
-                send.stopped().await.expect("crusher is connected");
+            }
+            Self::AfterStreamEnd => {
+                truncate_answer(connection).await;
             }
         }
         connection.close(0u32.into(), b"restarting");
     }
+}
+
+async fn send_partial_answer(connection: &Connection) -> SendStream {
+    let (mut send, mut recv) = connection.accept_bi().await.expect("version stream");
+    recv_version(&mut recv).await;
+    send.write_all(&PARTIAL_ANSWER).await.expect("partial");
+    send
+}
+
+/// Ends the answer after [`PARTIAL_ANSWER`], waits until crusher has
+/// acknowledged that, and returns when the stream was ended.
+async fn truncate_answer(connection: &Connection) -> Instant {
+    let mut send = send_partial_answer(connection).await;
+    send.finish().expect("the stream is open");
+    let ended_at = Instant::now();
+    // Crusher waits for the connection to close, so it is still there to
+    // acknowledge the end of the stream.
+    send.stopped().await.expect("crusher is connected");
+    ended_at
 }
 
 /// Reads crusher's version, which it sends with an 8-byte length.
@@ -110,8 +150,21 @@ struct ControlRun {
 
 impl ControlRun {
     async fn start(path: ConnectionPath, addr: SocketAddr) -> Self {
-        INGEST_CHANNEL.write().await.clear();
         let endpoint = client::config(&cert_key()).expect("client endpoint");
+        Self::start_from(endpoint, path, addr).await
+    }
+
+    /// Runs the control on `network`, with the transport crusher configures,
+    /// against [`GIGANTO_ADDR`].
+    async fn start_on(network: &MemoryNetwork, path: ConnectionPath) -> Self {
+        let mut endpoint = network.attach(CRUSHER_ADDR, Duration::ZERO, None);
+        let config = client::client_config(&cert_key()).expect("client configuration");
+        endpoint.set_default_client_config(config);
+        Self::start_from(endpoint, path, GIGANTO_ADDR).await
+    }
+
+    async fn start_from(endpoint: Endpoint, path: ConnectionPath, addr: SocketAddr) -> Self {
+        INGEST_CHANNEL.write().await.clear();
         let coordinator = CancellationCoordinator::new();
         let dir = tempfile::tempdir().unwrap();
         let (policy_handle, actor_task) =
@@ -213,6 +266,58 @@ impl ControlRun {
     }
 }
 
+/// Serves `connection` as a Giganto that is back, and checks that the control
+/// goes on where it was: ingest stores the window that waited, once, and
+/// publish requests its policy's stream.
+async fn serve_resumed(
+    path: ConnectionPath,
+    connection: Connection,
+) -> tokio::task::JoinHandle<()> {
+    match path {
+        ConnectionPath::Ingest => {
+            let (stored_send, stored) = async_channel::unbounded();
+            let peer = tokio::spawn(handle_ingest_connection(
+                connection,
+                None,
+                IngestNotify {
+                    series: Some(stored_send),
+                    frames: None,
+                },
+                None,
+                IngestBehavior::Default,
+            ));
+            let (_, series) = timeout(TEST_TIMEOUT, stored.recv())
+                .await
+                .expect("the window that waited is stored")
+                .unwrap();
+            assert_eq!(series.series, [1.0]);
+            let again = timeout(Duration::from_millis(100), stored.recv()).await;
+            assert!(!matches!(again, Ok(Ok(_))), "the window is stored once");
+            peer
+        }
+        ConnectionPath::Publish => {
+            let (sender, requests) = async_channel::unbounded();
+            let peer = tokio::spawn(async move {
+                handle_publish_connection(
+                    connection,
+                    &[],
+                    Duration::ZERO,
+                    false,
+                    None,
+                    PublishBehavior::RecordRequests { sender },
+                )
+                .await;
+            });
+            let (_, _, request) = timeout(TEST_TIMEOUT, requests.recv())
+                .await
+                .expect("the policy's stream is requested")
+                .unwrap();
+            assert_eq!(request.id, DEFAULT_POLICY_ID.to_string());
+            peer
+        }
+    }
+}
+
 /// Giganto goes away before its answer to the version handshake is complete.
 /// The control waits [`SERVER_RETRY_INTERVAL`], connects again and goes on:
 /// ingest stores the window that waited, publish requests its policy's stream.
@@ -246,47 +351,7 @@ async fn control_retries_after_a_loss_during_the_version_handshake(
 
     server.set_server_config(Some(config_server()));
     let second = accept(&server).await;
-    let peer = match path {
-        ConnectionPath::Ingest => {
-            let (stored_send, stored) = async_channel::unbounded();
-            let peer = tokio::spawn(handle_ingest_connection(
-                second,
-                None,
-                IngestNotify {
-                    series: Some(stored_send),
-                    frames: None,
-                },
-                None,
-                IngestBehavior::Default,
-            ));
-            let (_, series) = timeout(TEST_TIMEOUT, stored.recv())
-                .await
-                .expect("the window that waited is stored")
-                .unwrap();
-            assert_eq!(series.series, [1.0]);
-            peer
-        }
-        ConnectionPath::Publish => {
-            let (sender, requests) = async_channel::unbounded();
-            let peer = tokio::spawn(async move {
-                handle_publish_connection(
-                    second,
-                    &[],
-                    Duration::ZERO,
-                    false,
-                    None,
-                    PublishBehavior::RecordRequests { sender },
-                )
-                .await;
-            });
-            let (_, _, request) = timeout(TEST_TIMEOUT, requests.recv())
-                .await
-                .expect("the policy's stream is requested")
-                .unwrap();
-            assert_eq!(request.id, DEFAULT_POLICY_ID.to_string());
-            peer
-        }
-    };
+    let peer = serve_resumed(path, second).await;
     assert_eq!(run.logs.count(&run.retry), 1, "one loss is one retry");
     assert!(
         timeout(Duration::ZERO, run.connection_notify.notified())
@@ -330,6 +395,187 @@ async fn cancellation_ends_the_wait_after_a_loss_during_the_version_handshake(
     server.close(0u32.into(), &[]);
 }
 
+/// Giganto ends its answer early and disappears, and no close of its
+/// connection arrives, twice in a row. The control waits however long QUIC
+/// takes to report each loss, connects again [`SERVER_RETRY_INTERVAL`] later,
+/// and goes on once Giganto is back.
+///
+/// The loss is reported after `reported`, counted from the end of the stream:
+///
+/// - Giganto disappears at once, with the end of crusher's stream not
+///   acknowledged. Sending it was what restarted the idle timeout last.
+/// - Giganto acknowledges that too and then disappears. The keep-alive it does
+///   not answer restarts the idle timeout.
+/// - Giganto disappears at once on a slow path, where three probe timeouts
+///   replace the idle timeout. A probe timeout is longer than the round trip.
+/// - Giganto goes on answering keep-alives until just before the control would
+///   take the connection for open.
+///
+/// Everything runs on the paused clock over a [`MemoryNetwork`], so time passes
+/// only when no task has anything left to do.
+#[rstest]
+#[case::at_once(
+    SHORT_DELAY,
+    Duration::ZERO,
+    MAX_IDLE_TIMEOUT..MAX_IDLE_TIMEOUT + Duration::from_secs(1)
+)]
+#[case::before_a_keep_alive(
+    SHORT_DELAY,
+    Duration::from_secs(1),
+    PEER_LOSS_TIMEOUT..PEER_LOSS_TIMEOUT + Duration::from_secs(1)
+)]
+#[case::on_a_slow_path(LONG_DELAY, Duration::ZERO, LONG_DELAY * 2 * 3..PAUSED_TEST_TIMEOUT)]
+#[case::just_before_the_deadline(
+    SHORT_DELAY,
+    JUST_BEFORE_DEADLINE,
+    JUST_BEFORE_DEADLINE + MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT * 2
+)]
+#[serial]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_retries_when_giganto_disappears_without_a_close(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+    #[case] delay: Duration,
+    #[case] stays_for: Duration,
+    #[case] reported: std::ops::Range<Duration>,
+) {
+    assert!(
+        LONG_DELAY * 2 * 3 > PEER_LOSS_TIMEOUT,
+        "the slow path delays the report beyond the usual time"
+    );
+    let network = MemoryNetwork::default();
+    let mut giganto = network.attach(GIGANTO_ADDR, delay, Some(config_server()));
+    let run = ControlRun::start_on(&network, path).await;
+    let mut incoming = giganto.accept().await.expect("the endpoint is open");
+
+    for (loss, next_delay) in [(1, delay), (2, SHORT_DELAY)] {
+        let connection = incoming.await.expect("the QUIC handshake completes");
+        let ended_at = truncate_answer(&connection).await + delay;
+        if !stays_for.is_zero() {
+            timeout(stays_for, connection.closed())
+                .await
+                .expect_err("crusher keeps the connection open");
+        }
+        network.detach(GIGANTO_ADDR);
+        connection.close(0u32.into(), b"lost");
+        assert_eq!(run.logs.count(&run.retry), loss - 1, "no loss is known yet");
+
+        // The Giganto that comes back knows nothing of the lost connection.
+        giganto = network.attach(GIGANTO_ADDR, next_delay, Some(config_server()));
+        incoming = timeout(PAUSED_TEST_TIMEOUT, giganto.accept())
+            .await
+            .expect("crusher connects again")
+            .expect("the endpoint is open");
+        assert_eq!(run.logs.count(&run.retry), loss, "one loss is one retry");
+        let reported_after = ended_at
+            .elapsed()
+            .checked_sub(Duration::from_secs(SERVER_RETRY_INTERVAL) + next_delay)
+            .expect("crusher waits before it tries again");
+        assert!(reported.contains(&reported_after), "{reported_after:?}");
+    }
+
+    let connection = incoming.await.expect("the QUIC handshake completes");
+    let peer = serve_resumed(path, connection).await;
+    assert_eq!(
+        run.logs.count("Retry"),
+        2,
+        "a connection made is not retried"
+    );
+    assert!(
+        timeout(Duration::ZERO, run.connection_notify.notified())
+            .await
+            .is_err(),
+        "the retry does not make the other control reconnect"
+    );
+
+    run.coordinator.request_cancellation("lost close test");
+    run.finish().await.expect("the control exits cleanly");
+    giganto.close(0u32.into(), &[]);
+    join_test_task("data store connection", peer).await;
+}
+
+/// Giganto ends its answer early and keeps the connection open. The control
+/// ends without a retry, two keep-alive intervals at most after a loss would
+/// have been reported, whether Giganto only answers keep-alives or sends its
+/// own, which leaves crusher none to send.
+#[rstest]
+#[serial]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_ends_after_a_truncated_answer_on_a_live_connection(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+    #[values(None, Some(KEEP_ALIVE_INTERVAL / 2))] giganto_keep_alive: Option<Duration>,
+) {
+    let mut config = config_server();
+    Arc::get_mut(&mut config.transport)
+        .expect("the transport is not shared")
+        .keep_alive_interval(giganto_keep_alive);
+    let network = MemoryNetwork::default();
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config));
+    let run = ControlRun::start_on(&network, path).await;
+    let connection = accept(&giganto).await;
+    let ended_at = truncate_answer(&connection).await;
+
+    // Only crusher closes the connection.
+    timeout(PAUSED_TEST_TIMEOUT, connection.closed())
+        .await
+        .expect("the control gives the connection up");
+    let kept_for = ended_at.elapsed();
+    assert!(kept_for >= PEER_LOSS_TIMEOUT, "{kept_for:?}");
+    assert!(
+        kept_for <= PEER_LOSS_TIMEOUT + KEEP_ALIVE_INTERVAL * 2 + Duration::from_secs(1),
+        "{kept_for:?}"
+    );
+    assert_eq!(
+        run.logs.count("Retry"),
+        0,
+        "a live connection is not retried"
+    );
+    let error = run.finish().await.expect_err("the control fails");
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with(&format!("Fail to connect to {GIGANTO_ADDR}: ")),
+        "{message}"
+    );
+    assert!(message.contains("Connection closed by peer"), "{message}");
+    giganto.close(0u32.into(), &[]);
+}
+
+/// A cancellation ends the control at once while it does not know yet whether
+/// the connection of a truncated answer is lost: while Giganto is still there,
+/// and after [`PEER_LOSS_TIMEOUT`], when only QUIC's report is waited for.
+#[rstest]
+#[serial]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancellation_ends_the_wait_after_a_truncated_answer(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+    #[values(false, true)] disappears: bool,
+) {
+    let network = MemoryNetwork::default();
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config_server()));
+    let mut run = ControlRun::start_on(&network, path).await;
+    let connection = accept(&giganto).await;
+    truncate_answer(&connection).await;
+    timeout(JUST_BEFORE_DEADLINE, &mut run.control)
+        .await
+        .expect_err("the control waits");
+    if disappears {
+        network.detach(GIGANTO_ADDR);
+        timeout(MAX_IDLE_TIMEOUT / 2, &mut run.control)
+            .await
+            .expect_err("the control still waits");
+    }
+
+    let cancelled_at = Instant::now();
+    run.coordinator.request_cancellation("cancelled wait test");
+    let result = (&mut run.control).await.expect("the control joins");
+    assert_eq!(cancelled_at.elapsed(), Duration::ZERO);
+    result.expect("the control exits cleanly");
+    assert_eq!(run.logs.count("Retry"), 0, "no loss was reported");
+
+    run.control = tokio::spawn(async { Ok(()) });
+    run.finish().await.unwrap();
+    giganto.close(0u32.into(), &[]);
+}
+
 /// How a connection fails for a reason that another try does not remove.
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
@@ -337,9 +583,6 @@ enum Refusal {
     Version,
     /// Giganto's answer is complete but is no answer.
     UnreadableAnswer,
-    /// Giganto ends its stream after [`PARTIAL_ANSWER`] and keeps the
-    /// connection open.
-    TruncatedAnswer,
     /// Crusher does not trust Giganto's certificate.
     ServerCertificate,
     /// Giganto does not trust crusher's certificate. Crusher learns it only
@@ -350,7 +593,7 @@ enum Refusal {
 impl Refusal {
     fn server_config(self) -> ServerConfig {
         match self {
-            Self::Version | Self::UnreadableAnswer | Self::TruncatedAnswer => config_server(),
+            Self::Version | Self::UnreadableAnswer => config_server(),
             Self::ServerCertificate => generate_rotated_tls_material().server_config,
             Self::ClientCertificate => server_config_from_material(
                 &fs::read(CERT_PATH).unwrap(),
@@ -381,15 +624,6 @@ impl Refusal {
                 send_handshake(&mut send, &[2]).await.unwrap();
                 connection.closed().await;
             }
-            Self::TruncatedAnswer => {
-                let connection = connection.expect("the QUIC handshake completes");
-                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-                recv_version(&mut recv).await;
-                send.write_all(&PARTIAL_ANSWER).await.unwrap();
-                send.finish().unwrap();
-                // Only crusher closes the connection.
-                connection.closed().await;
-            }
             Self::ServerCertificate | Self::ClientCertificate => {
                 connection.expect_err("the certificate is refused");
             }
@@ -401,7 +635,6 @@ impl Refusal {
         match self {
             Self::Version => Some("is not supported"),
             Self::UnreadableAnswer => Some("Invalid message"),
-            Self::TruncatedAnswer => Some("Connection closed by peer"),
             Self::ServerCertificate => None,
             Self::ClientCertificate => Some("the cryptographic handshake failed: error 48"),
         }
@@ -416,7 +649,6 @@ async fn control_ends_without_a_retry_when_refused(
     #[values(
         Refusal::Version,
         Refusal::UnreadableAnswer,
-        Refusal::TruncatedAnswer,
         Refusal::ServerCertificate,
         Refusal::ClientCertificate
     )]
