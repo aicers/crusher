@@ -32,13 +32,24 @@ const SHORT_DELAY: Duration = Duration::from_millis(1);
 /// the round trip, exceed even [`PEER_LOSS_TIMEOUT`].
 const LONG_DELAY: Duration = Duration::from_secs(6);
 
-/// Shortly before the control may take a connection whose answer ended early for
-/// open, counted from the end of the answer.
-const JUST_BEFORE_DEADLINE: Duration = PEER_LOSS_TIMEOUT.saturating_sub(Duration::from_secs(1));
+/// Shortly before QUIC would report the loss of a Giganto that disappeared as
+/// it ended its answer, counted from the end of the answer.
+const JUST_BEFORE_USUAL_REPORT: Duration = PEER_LOSS_TIMEOUT.saturating_sub(Duration::from_secs(1));
 
 /// How long a test on the paused clock waits for what must happen at some
-/// point. It is longer than any loss takes to be reported.
-const PAUSED_TEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// point. It is longer than any wait for the loss of a connection.
+const PAUSED_TEST_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Returns how long after the end of its answer Giganto can disappear at the
+/// latest for the loss to be reported before the deadline, on a path whose round
+/// trip leaves the idle timeout as it is configured.
+fn latest_disappearance() -> Duration {
+    let now = Instant::now();
+    stream_end_deadline(now, now)
+        .duration_since(now)
+        .checked_sub(PEER_LOSS_TIMEOUT + Duration::from_secs(1))
+        .expect("the deadline leaves time for the report")
+}
 
 /// Where Giganto goes away during the version handshake.
 #[derive(Clone, Copy, Debug)]
@@ -411,8 +422,10 @@ async fn cancellation_ends_the_wait_after_a_loss_during_the_version_handshake(
 ///   not answer restarts the idle timeout.
 /// - Giganto disappears at once on a slow path, where three probe timeouts
 ///   replace the idle timeout. A probe timeout is longer than the round trip.
-/// - Giganto goes on answering keep-alives until just before the control would
-///   take the connection for open.
+/// - Giganto goes on answering keep-alives until just before QUIC would have
+///   reported the loss.
+/// - Giganto goes on answering them for as long as the loss can still be
+///   reported before the control takes the connection for open.
 ///
 /// Everything runs on the paused clock over a [`MemoryNetwork`], so time passes
 /// only when no task has anything left to do.
@@ -428,10 +441,15 @@ async fn cancellation_ends_the_wait_after_a_loss_during_the_version_handshake(
     PEER_LOSS_TIMEOUT..PEER_LOSS_TIMEOUT + Duration::from_secs(1)
 )]
 #[case::on_a_slow_path(LONG_DELAY, Duration::ZERO, LONG_DELAY * 2 * 3..PAUSED_TEST_TIMEOUT)]
-#[case::just_before_the_deadline(
+#[case::just_before_the_usual_report(
     SHORT_DELAY,
-    JUST_BEFORE_DEADLINE,
-    JUST_BEFORE_DEADLINE + MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT * 2
+    JUST_BEFORE_USUAL_REPORT,
+    JUST_BEFORE_USUAL_REPORT + MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT * 2
+)]
+#[case::as_late_as_possible(
+    SHORT_DELAY,
+    latest_disappearance(),
+    latest_disappearance() + KEEP_ALIVE_INTERVAL..latest_disappearance() + PEER_LOSS_TIMEOUT * 2
 )]
 #[serial]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -510,7 +528,7 @@ async fn control_retries_a_loss_despite_late_duplicates(
     let run = ControlRun::start_on(&network, path).await;
     let connection = accept(&giganto).await;
     let ended_at = truncate_answer(&connection).await;
-    timeout(JUST_BEFORE_DEADLINE, connection.closed())
+    timeout(JUST_BEFORE_USUAL_REPORT, connection.closed())
         .await
         .expect_err("crusher keeps the connection open");
     let duplicate = network.last_datagram_to(CRUSHER_ADDR);
@@ -534,7 +552,8 @@ async fn control_retries_a_loss_despite_late_duplicates(
         .checked_sub(Duration::from_secs(SERVER_RETRY_INTERVAL))
         .expect("crusher waits before it tries again");
     assert!(
-        (JUST_BEFORE_DEADLINE + MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT * 2).contains(&reported_after),
+        (JUST_BEFORE_USUAL_REPORT + MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT * 2)
+            .contains(&reported_after),
         "{reported_after:?}"
     );
     assert_eq!(run.logs.count(&run.retry), 1, "one loss is one retry");
@@ -594,53 +613,68 @@ async fn control_retries_a_loss_on_a_path_that_slowed_down(
     join_test_task("data store connection", peer).await;
 }
 
-/// The wait after an early end of the answer ends at its deadline, and neither
-/// datagrams that arrive late nor a report of QUIC that is still to come move
-/// it.
+/// Giganto ends its answer early, sends one more packet and disappears, and the
+/// packet arrives only after the loss would have been reported without it. It is
+/// authentic and no duplicate, but does not show that Giganto is still there, so
+/// the control waits until QUIC reports the loss, and then connects again.
 #[rstest]
-#[case::before_listening(PEER_LOSS_TIMEOUT / 2)]
-#[case::while_listening(PEER_LOSS_TIMEOUT + KEEP_ALIVE_INTERVAL * 3 / 2)]
+#[serial]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn the_wait_after_a_stream_end_never_passes_its_deadline(#[case] limit: Duration) {
+async fn control_retries_a_loss_despite_a_late_packet(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+    #[values(Duration::from_secs(2), Duration::from_secs(10))] late_by: Duration,
+) {
     let network = MemoryNetwork::default();
-    let giganto = network.attach(GIGANTO_ADDR, LONG_DELAY, Some(config_server()));
-    let mut crusher = network.attach(CRUSHER_ADDR, Duration::ZERO, None);
-    crusher.set_default_client_config(client::client_config(&cert_key()).unwrap());
-    let connecting = crusher.connect(GIGANTO_ADDR, HOST).unwrap();
-    let (connection, _peer) = tokio::join!(
-        async { connecting.await.expect("the QUIC handshake completes") },
-        async {
-            let incoming = giganto.accept().await.expect("the endpoint is open");
-            incoming.await.expect("the QUIC handshake completes")
-        }
-    );
-    // What Giganto sent last has arrived.
-    sleep(LONG_DELAY * 2).await;
-    let duplicate = network.last_datagram_to(CRUSHER_ADDR);
-    network.detach(GIGANTO_ADDR);
-
-    let started_at = Instant::now();
-    let mut repeat = interval(Duration::from_secs(1));
-    let wait = loss_after_stream_end(&connection, started_at + limit);
-    tokio::pin!(wait);
-    let loss = loop {
-        tokio::select! {
-            loss = &mut wait => break loss,
-            _ = repeat.tick() => network.deliver(CRUSHER_ADDR, duplicate.clone()),
-        }
-    };
-    assert!(loss.is_none(), "{loss:?}");
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config_server()));
+    let run = ControlRun::start_on(&network, path).await;
+    let connection = accept(&giganto).await;
+    let ended_at = truncate_answer(&connection).await;
+    timeout(JUST_BEFORE_USUAL_REPORT, connection.closed())
+        .await
+        .expect_err("crusher keeps the connection open");
+    network.set_delay(GIGANTO_ADDR, late_by);
+    let sent_before = connection.stats().udp_tx.datagrams;
+    // Announcing more streams takes a packet.
+    connection.set_max_concurrent_bi_streams(1000_u32.into());
+    timeout(Duration::from_millis(1), connection.closed())
+        .await
+        .expect_err("crusher keeps the connection open");
     assert!(
-        (limit..limit + Duration::from_millis(10)).contains(&started_at.elapsed()),
-        "{:?}",
-        started_at.elapsed()
+        connection.stats().udp_tx.datagrams > sent_before,
+        "Giganto sends a packet"
     );
+    let arrives_after = ended_at.elapsed() + late_by;
+    assert!(arrives_after > PEER_LOSS_TIMEOUT, "{arrives_after:?}");
+    network.detach(GIGANTO_ADDR);
+    connection.close(0u32.into(), b"lost");
+
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config_server()));
+    let incoming = timeout(PAUSED_TEST_TIMEOUT, giganto.accept())
+        .await
+        .expect("crusher connects again")
+        .expect("the endpoint is open");
+    let reported_after = ended_at
+        .elapsed()
+        .checked_sub(Duration::from_secs(SERVER_RETRY_INTERVAL))
+        .expect("crusher waits before it tries again");
+    // The late packet restarted the idle timeout.
+    assert!(
+        reported_after + Duration::from_millis(10) >= arrives_after + MAX_IDLE_TIMEOUT,
+        "{reported_after:?}"
+    );
+    assert_eq!(run.logs.count(&run.retry), 1, "one loss is one retry");
+
+    let connection = incoming.await.expect("the QUIC handshake completes");
+    let peer = serve_resumed(path, connection).await;
+    run.coordinator.request_cancellation("late packet test");
+    run.finish().await.expect("the control exits cleanly");
+    giganto.close(0u32.into(), &[]);
+    join_test_task("data store connection", peer).await;
 }
 
 /// Giganto ends its answer early and keeps the connection open. The control
-/// ends without a retry, two keep-alive intervals and the path's delay at most
-/// after a loss would have been reported, whether Giganto only answers
-/// keep-alives or sends its own, which leaves crusher none to send.
+/// ends without a retry at the deadline fixed when the stream ended, whether
+/// Giganto only answers keep-alives or sends its own.
 #[rstest]
 #[serial]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -655,6 +689,7 @@ async fn control_ends_after_a_truncated_answer_on_a_live_connection(
         .keep_alive_interval(giganto_keep_alive);
     let network = MemoryNetwork::default();
     let giganto = network.attach(GIGANTO_ADDR, delay, Some(config));
+    let started_at = Instant::now();
     let run = ControlRun::start_on(&network, path).await;
     let incoming = giganto.accept().await.expect("the endpoint is open");
     let connection = incoming.await.expect("the QUIC handshake completes");
@@ -664,12 +699,16 @@ async fn control_ends_after_a_truncated_answer_on_a_live_connection(
     timeout(PAUSED_TEST_TIMEOUT, connection.closed())
         .await
         .expect("the control gives the connection up");
-    let kept_for = ended_at.elapsed();
-    assert!(kept_for >= PEER_LOSS_TIMEOUT, "{kept_for:?}");
-    // The end of the stream, a keep-alive, its answer and crusher's close each
-    // cross the path once.
-    let latest = PEER_LOSS_TIMEOUT + KEEP_ALIVE_INTERVAL * 2 + delay * 4 + Duration::from_secs(1);
-    assert!(kept_for <= latest, "{kept_for:?}");
+    // The end of the stream and crusher's close each cross the path once.
+    let expected = stream_end_deadline(started_at, ended_at + delay) + delay;
+    let tolerance = Duration::from_secs(1);
+    let now = Instant::now();
+    assert!(
+        (expected - tolerance..expected + tolerance).contains(&now),
+        "kept for {:?} instead of {:?}",
+        now - ended_at,
+        expected - ended_at
+    );
     assert_eq!(
         run.logs.count("Retry"),
         0,
@@ -687,7 +726,7 @@ async fn control_ends_after_a_truncated_answer_on_a_live_connection(
 
 /// A cancellation ends the control at once while it does not know yet whether
 /// the connection of a truncated answer is lost: while Giganto is still there,
-/// and after [`PEER_LOSS_TIMEOUT`], when only QUIC's report is waited for.
+/// and after it has disappeared, before QUIC reports that.
 #[rstest]
 #[serial]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -700,7 +739,7 @@ async fn cancellation_ends_the_wait_after_a_truncated_answer(
     let mut run = ControlRun::start_on(&network, path).await;
     let connection = accept(&giganto).await;
     truncate_answer(&connection).await;
-    timeout(JUST_BEFORE_DEADLINE, &mut run.control)
+    timeout(JUST_BEFORE_USUAL_REPORT, &mut run.control)
         .await
         .expect_err("the control waits");
     if disappears {

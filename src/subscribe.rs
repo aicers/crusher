@@ -1167,6 +1167,12 @@ async fn publish_connect(
 /// closed too. This reports it as [`HandshakeError::ConnectionLost`] if the
 /// connection was, so that `ConnectionClosed` is left for an incomplete answer
 /// on a connection that Giganto keeps open.
+///
+/// The end of the stream can arrive ahead of the connection's close, and the
+/// close may never arrive: QUIC then reports the loss only once its idle timeout
+/// has passed. Until [`stream_end_deadline`], nothing but that report decides.
+/// In particular, a packet that arrives does not show that Giganto is still
+/// there: it may have been on its way when Giganto disappeared.
 async fn version_handshake(
     conn: &Connection,
     version: &str,
@@ -1175,7 +1181,7 @@ async fn version_handshake(
     let result = client_handshake(conn, version).await;
     if matches!(result, Err(HandshakeError::ConnectionClosed)) {
         let deadline = stream_end_deadline(connecting_since, Instant::now());
-        if let Some(error) = loss_after_stream_end(conn, deadline).await {
+        if let Ok(error) = timeout_at(deadline, conn.closed()).await {
             return Err(HandshakeError::ConnectionLost(error));
         }
     }
@@ -1186,94 +1192,27 @@ async fn version_handshake(
 /// to open at `connecting_since` and whose answer stream ended early at
 /// `ended_at`.
 ///
-/// QUIC has reported the loss by then if nothing arrives from
-/// [`PEER_LOSS_TIMEOUT`] after the end of the stream on. The last keep-alive
-/// then restarts the idle timeout within [`KEEP_ALIVE_INTERVAL`], and that
-/// timeout is the longer of [`MAX_IDLE_TIMEOUT`](client::MAX_IDLE_TIMEOUT) and
-/// three probe timeouts. How far the round trip grows after the end of the
-/// stream is not known yet, but none measured until then is longer than the
-/// connection is old. A probe timeout is the mean round trip, plus four times
-/// its variation, plus the peer's acknowledgment delay, which QUIC limits to
-/// 2^14 ms. Each of these six parts is at most the age of the connection, so
-/// three probe timeouts are at most 18 times that age, which exceeds
-/// `MAX_IDLE_TIMEOUT` as well.
+/// QUIC has reported the loss by then if Giganto's last packet arrives within
+/// [`PEER_LOSS_TIMEOUT`] of the end of the stream, whatever the path is like.
+/// The last keep-alive then restarts the idle timeout within
+/// [`KEEP_ALIVE_INTERVAL`], and that timeout is the longer of
+/// [`MAX_IDLE_TIMEOUT`](client::MAX_IDLE_TIMEOUT) and three probe timeouts. How
+/// far the round trip grows after the end of the stream is not known yet, but
+/// none measured until then is longer than the connection is old. A probe
+/// timeout is the mean round trip, plus four times its variation, plus the
+/// peer's acknowledgment delay, which QUIC limits to 2^14 ms. Each of these six
+/// parts is at most the age of the connection, so three probe timeouts are at
+/// most 18 times that age, which exceeds `MAX_IDLE_TIMEOUT` as well.
+///
+/// Few paths need more than a small part of that time. On any other, the loss
+/// is reported in time even if the last packet arrives minutes later.
 fn stream_end_deadline(connecting_since: Instant, ended_at: Instant) -> Instant {
     const PROBE_TIMEOUTS: u32 = 3;
     const PROBE_TIMEOUT_PARTS: u32 = 6;
 
-    let listening_from = ended_at + PEER_LOSS_TIMEOUT;
-    let longest_round_trip = listening_from.duration_since(connecting_since);
-    listening_from + KEEP_ALIVE_INTERVAL + longest_round_trip * PROBE_TIMEOUT_PARTS * PROBE_TIMEOUTS
-}
-
-/// Waits for the loss of `conn`, whose answer stream just ended early, and
-/// returns it, or `None` if Giganto keeps the connection open. Never waits
-/// beyond `deadline`.
-///
-/// The end of the stream can arrive ahead of the connection's close, and the
-/// close may never arrive: QUIC then reports the loss only once its idle
-/// timeout has passed. [`PEER_LOSS_TIMEOUT`] after the end of the stream, a
-/// connection is taken for open as soon as Giganto still sends something on it.
-/// A Giganto that is there answers the next keep-alive, so that takes two
-/// keep-alive intervals at most, plus the path's delay. One that is silent is
-/// waited for until QUIC reports its loss, which can be later still: Giganto
-/// may have gone away some time after the stream ended, and a path with a long
-/// round trip extends the idle timeout. [`stream_end_deadline`] leaves time for
-/// both.
-async fn loss_after_stream_end(conn: &Connection, deadline: Instant) -> Option<ConnectionError> {
-    let closed = conn.closed();
-    tokio::pin!(closed);
-    let mut wait_until = deadline.min(Instant::now() + PEER_LOSS_TIMEOUT);
-    if let Ok(error) = timeout_at(wait_until, &mut closed).await {
-        return Some(error);
-    }
-    let received = received_frames(conn);
-    while wait_until < deadline && received_frames(conn) == received {
-        wait_until = deadline.min(Instant::now() + KEEP_ALIVE_INTERVAL);
-        if let Ok(error) = timeout_at(wait_until, &mut closed).await {
-            return Some(error);
-        }
-    }
-    // What arrived last may have been the close.
-    conn.close_reason()
-}
-
-/// Returns how many frames the peer has sent on `conn`.
-///
-/// QUIC counts a frame only after it has authenticated the packet and found it
-/// to be no duplicate, which is also when it restarts the idle timeout. The
-/// number of UDP datagrams counts forged and repeated ones too, which say
-/// nothing about the peer.
-fn received_frames(conn: &Connection) -> u64 {
-    let frames = conn.stats().frame_rx;
-    [
-        frames.acks,
-        frames.ack_frequency,
-        frames.connection_close,
-        frames.crypto,
-        frames.data_blocked,
-        frames.datagram,
-        frames.handshake_done.into(),
-        frames.immediate_ack,
-        frames.max_data,
-        frames.max_stream_data,
-        frames.max_streams_bidi,
-        frames.max_streams_uni,
-        frames.new_connection_id,
-        frames.new_token,
-        frames.path_challenge,
-        frames.path_response,
-        frames.ping,
-        frames.reset_stream,
-        frames.retire_connection_id,
-        frames.stop_sending,
-        frames.stream,
-        frames.stream_data_blocked,
-        frames.streams_blocked_bidi,
-        frames.streams_blocked_uni,
-    ]
-    .iter()
-    .sum()
+    let last_arrival = ended_at + PEER_LOSS_TIMEOUT;
+    let longest_round_trip = last_arrival.duration_since(connecting_since);
+    last_arrival + KEEP_ALIVE_INTERVAL + longest_round_trip * PROBE_TIMEOUT_PARTS * PROBE_TIMEOUTS
 }
 
 /// Returns whether an error of [`ingest_connect`] or [`publish_connect`] is a
