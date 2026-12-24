@@ -88,10 +88,11 @@ async fn order_of_a_stream_gives_its_sensor_whatever_the_order_of_arrival() {
 
 /// A stream of an order that was not requested and a second one of the same
 /// order are stopped and count as no arrival, so the stream still to come
-/// binds.
+/// binds. The log names each dropped stream and each bound one.
 #[serial]
 #[tokio::test]
 async fn unrequested_and_repeated_orders_are_dropped_and_the_rest_still_bind() {
+    let log = LogCapture::start();
     let bundle = Bundle::start(bundle_policy(), None, event_time_only()).await;
     let (connection, _) = bundle.requests(2).await;
     let mut second = GigantoStream::open(&connection, 1).await;
@@ -102,9 +103,54 @@ async fn unrequested_and_repeated_orders_are_dropped_and_the_rest_still_bind() {
             .await
             .unwrap_or_else(|_| panic!("the stream of order {order} is stopped"));
         assert_eq!(stopped.unwrap(), Some(0u32.into()), "order {order}");
+        assert_eq!(
+            log.count(&format!(
+                "Inbound stream {POLICY_ID}/{order} for an unknown"
+            )),
+            1,
+            "order {order}"
+        );
     }
     let mut first = GigantoStream::open(&connection, 0).await;
     for stream in [&mut first, &mut second] {
+        stream.event(BASE_TS_NANOS).await;
+        stream.event(past_grace(0)).await;
+    }
+    let window = bundle.next_window().await;
+    assert_eq!(window.series.iter().sum::<f64>(), 2.0, "both streams bound");
+    for position in [1, 2] {
+        assert_eq!(
+            log.count(&format!(
+                "stream {position} of 2 of policy {POLICY_ID} has been connected"
+            )),
+            1,
+            "position {position}"
+        );
+    }
+    bundle.finish().await;
+}
+
+/// A start message with only a policy ID, the earlier form, names no sensor: it
+/// is reported, and the policy is requested again on a new connection, whose
+/// streams bind.
+#[serial]
+#[tokio::test]
+async fn start_message_without_an_order_is_reported_and_requested_again() {
+    let log = LogCapture::start();
+    let bundle = Bundle::start(bundle_policy(), None, event_time_only()).await;
+    let (connection, _) = bundle.requests(2).await;
+    let mut unreadable = connection.open_uni().await.unwrap();
+    send_raw(&mut unreadable, POLICY_ID.to_string().as_bytes())
+        .await
+        .unwrap();
+    let (replaced, _) = timeout(RECONNECT_TEST_TIMEOUT, bundle.requests(2))
+        .await
+        .expect("the policy is requested again");
+    assert_ne!(replaced.stable_id(), connection.stable_id());
+    assert_eq!(log.count("Failed to receive stream start message"), 1);
+
+    for order in 0..2 {
+        let mut stream = GigantoStream::open(&replaced, order).await;
         stream.event(BASE_TS_NANOS).await;
         stream.event(past_grace(0)).await;
     }
