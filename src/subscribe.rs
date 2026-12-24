@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
     sync::Arc,
 };
 
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender};
 use giganto_client::{
     RawEventKind,
-    connection::client_handshake,
+    connection::{HandshakeError, client_handshake},
     frame::{RecvError, send_raw},
     ingest::{
         network::{
@@ -31,7 +32,9 @@ use giganto_client::{
     },
 };
 use num_traits::ToPrimitive;
-use quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt, WriteError};
+use quinn::{
+    Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStream, VarInt, WriteError,
+};
 use review_protocol::types::{
     ConnField, Measure, RawEventKind as PolicyRawEventKind, TimeSeriesGenerationPolicy,
 };
@@ -73,6 +76,9 @@ const STORE_BEFORE_RECONNECT_WARN_INTERVAL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+
+/// The QUIC error codes that carry a TLS alert.
+const TLS_ALERT_CODES: RangeInclusive<u64> = 0x100..=0x1ff;
 
 /// The fewest inbound streams a Publish connection lets Giganto have open at
 /// once: quinn's default, which applied before crusher raised it.
@@ -720,30 +726,21 @@ async fn ingest_connection_control(
                 }
             }
             Err(e) => {
-                if let Some(e) = e.downcast_ref::<ConnectionError>() {
-                    match e {
-                        ConnectionError::ConnectionClosed(_)
-                        | ConnectionError::ApplicationClosed(_)
-                        | ConnectionError::Reset
-                        | ConnectionError::TimedOut => {
-                            warn!(
-                                "Retry connection to {} after {} seconds.",
-                                server_addr, SERVER_RETRY_INTERVAL,
-                            );
-                            tokio::select! {
-                                biased;
-                                () = coordinator.cancelled() => return Ok(()),
-                                () = sleep(Duration::from_secs(SERVER_RETRY_INTERVAL)) => {}
-                            }
-                            continue;
-                        }
-                        ConnectionError::TransportError(_) => {
-                            bail!("Invalid peer certificate contents");
-                        }
-                        _ => {}
+                if !is_worth_another_try(&e) {
+                    if let Some(ConnectionError::TransportError(_)) = e.downcast_ref() {
+                        bail!("Invalid peer certificate contents");
                     }
+                    bail!("Fail to connect to {server_addr}: {e:?}");
                 }
-                bail!("Fail to connect to {server_addr}: {e:?}");
+                warn!(
+                    "Retry connection to {} after {} seconds.",
+                    server_addr, SERVER_RETRY_INTERVAL,
+                );
+                tokio::select! {
+                    biased;
+                    () = coordinator.cancelled() => return Ok(()),
+                    () = sleep(Duration::from_secs(SERVER_RETRY_INTERVAL)) => {}
+                }
             }
         }
     }
@@ -924,20 +921,14 @@ async fn publish_connection_control(
                     },
                 }
             }
-            Err(error) => match error.downcast_ref::<ConnectionError>() {
-                Some(
-                    ConnectionError::ConnectionClosed(_)
-                    | ConnectionError::ApplicationClosed(_)
-                    | ConnectionError::Reset
-                    | ConnectionError::TimedOut,
-                ) => {}
-                Some(ConnectionError::TransportError(_)) => {
-                    bail!("Invalid peer certificate contents")
-                }
-                _ => {
+            Err(error) => {
+                if !is_worth_another_try(&error) {
+                    if let Some(ConnectionError::TransportError(_)) = error.downcast_ref() {
+                        bail!("Invalid peer certificate contents");
+                    }
                     return Err(error).with_context(|| format!("Fail to connect to {server_addr}"));
                 }
-            },
+            }
         }
         warn!("Retry Publish connection to {server_addr} after {SERVER_RETRY_INTERVAL} seconds");
         tokio::select! {
@@ -1164,6 +1155,71 @@ async fn publish_connect(
         server_address
     );
     Ok((conn, send))
+}
+
+/// Returns whether an error of [`ingest_connect`] or [`publish_connect`] is a
+/// connection lost to a Giganto that may be back at the next try.
+///
+/// A connection can be lost in the QUIC handshake or in the version handshake
+/// that follows it, and the same losses are retried in both, but for one. In
+/// TLS 1.3 crusher's side of the QUIC handshake is done before Giganto has
+/// checked crusher's certificate, so a refusal of it reaches the version
+/// handshake, as a close that carries a TLS alert. The next try would be
+/// refused as well.
+fn is_worth_another_try(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<ConnectionError>() {
+        return is_peer_away(error);
+    }
+    let Some(error) = error.downcast_ref::<HandshakeError>() else {
+        return false;
+    };
+    match error {
+        // The answer's stream ended early, as it does when Giganto drops the
+        // stream along with the connection.
+        HandshakeError::ConnectionClosed => true,
+        HandshakeError::ConnectionLost(error)
+        | HandshakeError::ReadError(ReadError::ConnectionLost(error))
+        | HandshakeError::WriteError(WriteError::ConnectionLost(error)) => {
+            is_peer_away(error) && !is_tls_refusal(error)
+        }
+        HandshakeError::ReadError(
+            ReadError::Reset(_)
+            | ReadError::ClosedStream
+            | ReadError::IllegalOrderedRead
+            | ReadError::ZeroRttRejected,
+        )
+        | HandshakeError::WriteError(
+            WriteError::Stopped(_) | WriteError::ClosedStream | WriteError::ZeroRttRejected,
+        )
+        | HandshakeError::SerializationFailure(_)
+        | HandshakeError::MessageTooLarge
+        | HandshakeError::InvalidMessage
+        | HandshakeError::InvalidVersionRequirement(_)
+        | HandshakeError::IncompatibleProtocol(_) => false,
+    }
+}
+
+/// Returns whether the peer closed the connection or stopped answering.
+fn is_peer_away(error: &ConnectionError) -> bool {
+    match error {
+        ConnectionError::ConnectionClosed(_)
+        | ConnectionError::ApplicationClosed(_)
+        | ConnectionError::Reset
+        | ConnectionError::TimedOut => true,
+        ConnectionError::VersionMismatch
+        | ConnectionError::TransportError(_)
+        | ConnectionError::LocallyClosed
+        | ConnectionError::CidsExhausted => false,
+    }
+}
+
+/// Returns whether the peer closed the connection with a TLS alert.
+fn is_tls_refusal(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ConnectionClosed(close)
+            if TLS_ALERT_CODES.contains(&u64::from(close.error_code))
+    )
 }
 
 /// The Publish control task owns the request stream and writes requests in order.
