@@ -39,9 +39,9 @@ impl Loss {
                 send.write_all(&[0]).await.expect("crusher is connected");
             } else {
                 send.finish().expect("the stream is open");
-                // Crusher may close the connection before it acknowledges the
-                // end of the stream.
-                let _ = send.stopped().await;
+                // Crusher waits for the connection to close, so it is still
+                // there to acknowledge the end of the stream.
+                send.stopped().await.expect("crusher is connected");
             }
         }
         connection.close(0u32.into(), b"restarting");
@@ -337,6 +337,9 @@ enum Refusal {
     Version,
     /// Giganto's answer is complete but is no answer.
     UnreadableAnswer,
+    /// Giganto ends its stream after [`PARTIAL_ANSWER`] and keeps the
+    /// connection open.
+    TruncatedAnswer,
     /// Crusher does not trust Giganto's certificate.
     ServerCertificate,
     /// Giganto does not trust crusher's certificate. Crusher learns it only
@@ -347,7 +350,7 @@ enum Refusal {
 impl Refusal {
     fn server_config(self) -> ServerConfig {
         match self {
-            Self::Version | Self::UnreadableAnswer => config_server(),
+            Self::Version | Self::UnreadableAnswer | Self::TruncatedAnswer => config_server(),
             Self::ServerCertificate => generate_rotated_tls_material().server_config,
             Self::ClientCertificate => server_config_from_material(
                 &fs::read(CERT_PATH).unwrap(),
@@ -378,6 +381,15 @@ impl Refusal {
                 send_handshake(&mut send, &[2]).await.unwrap();
                 connection.closed().await;
             }
+            Self::TruncatedAnswer => {
+                let connection = connection.expect("the QUIC handshake completes");
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                recv_version(&mut recv).await;
+                send.write_all(&PARTIAL_ANSWER).await.unwrap();
+                send.finish().unwrap();
+                // Only crusher closes the connection.
+                connection.closed().await;
+            }
             Self::ServerCertificate | Self::ClientCertificate => {
                 connection.expect_err("the certificate is refused");
             }
@@ -389,6 +401,7 @@ impl Refusal {
         match self {
             Self::Version => Some("is not supported"),
             Self::UnreadableAnswer => Some("Invalid message"),
+            Self::TruncatedAnswer => Some("Connection closed by peer"),
             Self::ServerCertificate => None,
             Self::ClientCertificate => Some("the cryptographic handshake failed: error 48"),
         }
@@ -403,6 +416,7 @@ async fn control_ends_without_a_retry_when_refused(
     #[values(
         Refusal::Version,
         Refusal::UnreadableAnswer,
+        Refusal::TruncatedAnswer,
         Refusal::ServerCertificate,
         Refusal::ClientCertificate
     )]
@@ -582,9 +596,6 @@ fn a_lost_connection_is_worth_another_try() {
         }
         assert_eq!(is_worth_another_try(&error.into()), in_quic, "{name}");
     }
-    assert!(is_worth_another_try(
-        &HandshakeError::ConnectionClosed.into()
-    ));
 }
 
 #[tokio::test]
@@ -604,6 +615,7 @@ async fn an_error_other_than_a_lost_connection_is_not_worth_another_try() {
     drop(client_connection);
 
     for error in [
+        HandshakeError::ConnectionClosed,
         HandshakeError::ReadError(ReadError::Reset(0u32.into())),
         HandshakeError::ReadError(ReadError::ClosedStream),
         HandshakeError::ReadError(ReadError::IllegalOrderedRead),

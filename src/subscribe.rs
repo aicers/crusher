@@ -77,6 +77,16 @@ const STORE_BEFORE_RECONNECT_WARN_INTERVAL: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
+/// How long a version handshake whose answer ended early waits for the
+/// connection to close as well. A Giganto that is going away closes it right
+/// after the stream, so one still open by then stays open. Shorter in tests,
+/// which keep it open.
+const CLOSE_AFTER_STREAM_END_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(10)
+};
+
 /// The QUIC error codes that carry a TLS alert.
 const TLS_ALERT_CODES: RangeInclusive<u64> = 0x100..=0x1ff;
 
@@ -1134,7 +1144,7 @@ async fn ingest_connect(
     version: &str,
 ) -> Result<Connection> {
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    client_handshake(&conn, version).await?;
+    version_handshake(&conn, version).await?;
     info!(
         "Connection established to data store ingest server {}",
         server_address
@@ -1149,12 +1159,33 @@ async fn publish_connect(
     version: &str,
 ) -> Result<(Connection, SendStream)> {
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    let (send, _) = client_handshake(&conn, version).await?;
+    let (send, _) = version_handshake(&conn, version).await?;
     info!(
         "Connection established to data store publish server {}",
         server_address
     );
     Ok((conn, send))
+}
+
+/// Performs the version handshake on `conn`.
+///
+/// giganto-client reports an answer whose stream ended early as
+/// [`HandshakeError::ConnectionClosed`], whether or not the connection was
+/// closed too. This reports it as [`HandshakeError::ConnectionLost`] if the
+/// connection was, so that `ConnectionClosed` is left for an incomplete answer
+/// on a connection that Giganto keeps open.
+async fn version_handshake(
+    conn: &Connection,
+    version: &str,
+) -> Result<(SendStream, RecvStream), HandshakeError> {
+    let result = client_handshake(conn, version).await;
+    if matches!(result, Err(HandshakeError::ConnectionClosed)) {
+        // The end of the stream can arrive ahead of the connection's close.
+        if let Ok(error) = timeout(CLOSE_AFTER_STREAM_END_TIMEOUT, conn.closed()).await {
+            return Err(HandshakeError::ConnectionLost(error));
+        }
+    }
+    result
 }
 
 /// Returns whether an error of [`ingest_connect`] or [`publish_connect`] is a
@@ -1174,9 +1205,6 @@ fn is_worth_another_try(error: &anyhow::Error) -> bool {
         return false;
     };
     match error {
-        // The answer's stream ended early, as it does when Giganto drops the
-        // stream along with the connection.
-        HandshakeError::ConnectionClosed => true,
         HandshakeError::ConnectionLost(error)
         | HandshakeError::ReadError(ReadError::ConnectionLost(error))
         | HandshakeError::WriteError(WriteError::ConnectionLost(error)) => {
@@ -1191,6 +1219,10 @@ fn is_worth_another_try(error: &anyhow::Error) -> bool {
         | HandshakeError::WriteError(
             WriteError::Stopped(_) | WriteError::ClosedStream | WriteError::ZeroRttRejected,
         )
+        // An incomplete answer on an open connection, as `version_handshake`
+        // reports the end of the stream along with the connection's as
+        // `ConnectionLost`.
+        | HandshakeError::ConnectionClosed
         | HandshakeError::SerializationFailure(_)
         | HandshakeError::MessageTooLarge
         | HandshakeError::InvalidMessage
