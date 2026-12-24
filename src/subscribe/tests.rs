@@ -1,4 +1,5 @@
 mod bundle;
+mod memory_network;
 mod records;
 mod regression;
 mod version_handshake;
@@ -71,12 +72,6 @@ async fn join_test_task<T>(name: &str, mut task: tokio::task::JoinHandle<T>) -> 
         task.abort();
         panic!("{name} did not finish within {TEST_TIMEOUT:?}");
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ConnectionPath {
-    Ingest,
-    Publish,
 }
 
 type PeerCertEvent = (ConnectionPath, Vec<u8>);

@@ -7,6 +7,7 @@ use std::task::Poll;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
+    fmt,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     sync::Arc,
@@ -53,7 +54,7 @@ use tracing::{info, warn};
 use crate::cancellation::CancellationCoordinator;
 #[cfg(test)]
 use crate::cancellation::SHUTDOWN_TIMEOUT as SHUTDOWN_DRAIN_TIMEOUT;
-use crate::client::{self, Certs, SERVER_RETRY_INTERVAL};
+use crate::client::{self, Certs, KEEP_ALIVE_INTERVAL, PEER_LOSS_TIMEOUT, SERVER_RETRY_INTERVAL};
 use crate::policy::{PolicyHandle, StreamPolicy};
 
 pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.42.0";
@@ -73,16 +74,6 @@ const PREVIOUS_STREAM_STORE_TIMEOUT: Duration = if cfg!(test) {
 /// hold that storing for several intervals.
 const STORE_BEFORE_RECONNECT_WARN_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(200)
-} else {
-    Duration::from_secs(10)
-};
-
-/// How long a version handshake whose answer ended early waits for the
-/// connection to close as well. A Giganto that is going away closes it right
-/// after the stream, so one still open by then stays open. Shorter in tests,
-/// which keep it open.
-const CLOSE_AFTER_STREAM_END_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
 } else {
     Duration::from_secs(10)
 };
@@ -1137,14 +1128,31 @@ fn allow_inbound_streams(conn: &Connection, requested: u64) {
     conn.set_max_concurrent_uni_streams(limit);
 }
 
+/// Which of the two data store connections a control holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionPath {
+    Ingest,
+    Publish,
+}
+
+impl fmt::Display for ConnectionPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ingest => "ingest",
+            Self::Publish => "publish",
+        })
+    }
+}
+
 async fn ingest_connect(
     endpoint: &Endpoint,
     server_address: SocketAddr,
     server_name: &str,
     version: &str,
 ) -> Result<Connection> {
+    let connecting_since = Instant::now();
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    version_handshake(&conn, version).await?;
+    version_handshake(&conn, version, ConnectionPath::Ingest, connecting_since).await?;
     info!(
         "Connection established to data store ingest server {}",
         server_address
@@ -1158,8 +1166,10 @@ async fn publish_connect(
     server_name: &str,
     version: &str,
 ) -> Result<(Connection, SendStream)> {
+    let connecting_since = Instant::now();
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    let (send, _) = version_handshake(&conn, version).await?;
+    let (send, _) =
+        version_handshake(&conn, version, ConnectionPath::Publish, connecting_since).await?;
     info!(
         "Connection established to data store publish server {}",
         server_address
@@ -1167,25 +1177,74 @@ async fn publish_connect(
     Ok((conn, send))
 }
 
-/// Performs the version handshake on `conn`.
+/// Performs the version handshake on `conn`, the connection of `path`, which
+/// crusher began to open at `connecting_since`.
 ///
 /// giganto-client reports an answer whose stream ended early as
 /// [`HandshakeError::ConnectionClosed`], whether or not the connection was
 /// closed too. This reports it as [`HandshakeError::ConnectionLost`] if the
 /// connection was, so that `ConnectionClosed` is left for an incomplete answer
 /// on a connection that Giganto keeps open.
+///
+/// The end of the stream can arrive ahead of the connection's close, and the
+/// close may never arrive: QUIC then reports the loss only once its idle timeout
+/// has passed. Until [`stream_end_deadline`], nothing but that report decides.
+/// In particular, a packet that arrives does not show that Giganto is still
+/// there: it may have been on its way when Giganto disappeared. The wait can
+/// take minutes, so it is announced once, unless the connection has already
+/// ended and there is nothing to wait for.
 async fn version_handshake(
     conn: &Connection,
     version: &str,
+    path: ConnectionPath,
+    connecting_since: Instant,
 ) -> Result<(SendStream, RecvStream), HandshakeError> {
     let result = client_handshake(conn, version).await;
     if matches!(result, Err(HandshakeError::ConnectionClosed)) {
-        // The end of the stream can arrive ahead of the connection's close.
-        if let Ok(error) = timeout(CLOSE_AFTER_STREAM_END_TIMEOUT, conn.closed()).await {
+        if let Some(error) = conn.close_reason() {
+            return Err(HandshakeError::ConnectionLost(error));
+        }
+        let ended_at = Instant::now();
+        let deadline = stream_end_deadline(connecting_since, ended_at);
+        let server = conn.remote_address();
+        let max_wait = deadline.duration_since(ended_at).as_secs_f64().ceil();
+        let notice = format!(
+            "Giganto's version answer on the {path} connection to {server} ended early. \
+             Waiting up to {max_wait} seconds for the connection to end."
+        );
+        warn!("{notice}");
+        if let Ok(error) = timeout_at(deadline, conn.closed()).await {
             return Err(HandshakeError::ConnectionLost(error));
         }
     }
     result
+}
+
+/// Returns when to stop waiting for the loss of a connection that crusher began
+/// to open at `connecting_since` and whose answer stream ended early at
+/// `ended_at`.
+///
+/// QUIC has reported the loss by then if Giganto's last packet arrives within
+/// [`PEER_LOSS_TIMEOUT`] of the end of the stream, whatever the path is like.
+/// The last keep-alive then restarts the idle timeout within
+/// [`KEEP_ALIVE_INTERVAL`], and that timeout is the longer of
+/// [`MAX_IDLE_TIMEOUT`](client::MAX_IDLE_TIMEOUT) and three probe timeouts. How
+/// far the round trip grows after the end of the stream is not known yet, but
+/// none measured until then is longer than the connection is old. A probe
+/// timeout is the mean round trip, plus four times its variation, plus the
+/// peer's acknowledgment delay, which QUIC limits to 2^14 ms. Each of these six
+/// parts is at most the age of the connection, so three probe timeouts are at
+/// most 18 times that age, which exceeds `MAX_IDLE_TIMEOUT` as well.
+///
+/// Few paths need more than a small part of that time. On any other, the loss
+/// is reported in time even if the last packet arrives minutes later.
+fn stream_end_deadline(connecting_since: Instant, ended_at: Instant) -> Instant {
+    const PROBE_TIMEOUTS: u32 = 3;
+    const PROBE_TIMEOUT_PARTS: u32 = 6;
+
+    let last_arrival = ended_at + PEER_LOSS_TIMEOUT;
+    let longest_round_trip = last_arrival.duration_since(connecting_since);
+    last_arrival + KEEP_ALIVE_INTERVAL + longest_round_trip * PROBE_TIMEOUT_PARTS * PROBE_TIMEOUTS
 }
 
 /// Returns whether an error of [`ingest_connect`] or [`publish_connect`] is a
