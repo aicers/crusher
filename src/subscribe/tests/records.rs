@@ -3,7 +3,9 @@
 
 use std::net::IpAddr;
 
-use giganto_client::ingest::network::{DnsRecordData, DnsResourceRecord};
+use giganto_client::ingest::network::{
+    CaptureOrigin, DnsRecordData, DnsResourceRecord, FtpCommand,
+};
 use review_protocol::types::{ConnField, Measure, RawEventKind as PolicyRawEventKind};
 use tokio::time::{Duration, Instant};
 
@@ -40,11 +42,39 @@ const NETWORK_KINDS: [PolicyRawEventKind; 20] = [
 
 const ORIG: &str = "10.1.2.3";
 const RESP: &str = "172.16.5.6";
+const SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// What a test record carries in the fields that giganto-client 0.39.0 added.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NewFields {
+    Empty,
+    Filled,
+}
+
+impl NewFields {
+    const ALL: [Self; 2] = [Self::Empty, Self::Filled];
+
+    /// Returns `value` if the fields are filled, and the empty value otherwise.
+    fn or_empty<T: Default>(self, value: T) -> T {
+        match self {
+            Self::Empty => T::default(),
+            Self::Filled => value,
+        }
+    }
+}
+
+fn capture_origin() -> CaptureOrigin {
+    CaptureOrigin {
+        input_port: "0000:3b:00.0".into(),
+        channel_vlan: Some(100),
+        vlan: Some(200),
+    }
+}
 
 /// Builds a record of a network kind with the fields every such kind shares,
 /// followed by the kind's own fields.
 macro_rules! record {
-    ($kind:ident, $orig:expr, $resp:expr, { $($field:ident: $value:expr),* $(,)? }) => {
+    ($kind:ident, $orig:expr, $resp:expr, $origin:expr, { $($field:ident: $value:expr),* $(,)? }) => {
         bincode::serialize(&$kind {
             orig_addr: $orig,
             orig_port: 40_000,
@@ -57,29 +87,37 @@ macro_rules! record {
             resp_pkts: 4,
             orig_l2_bytes: 5,
             resp_l2_bytes: 6,
-            $($field: $value),*
+            $($field: $value,)*
+            origin: $origin,
         })
         .expect("a record serializes")
     };
 }
 
 /// Returns a bincode-encoded giganto-client record of `kind` between `orig`
-/// and `resp`, or `None` for a kind that is not a network kind.
+/// and `resp` with its new fields as `new` says, or `None` for a kind that is
+/// not a network kind.
 #[allow(clippy::too_many_lines)] // One literal per network kind.
-pub(super) fn network_record(
+fn network_record(
     kind: PolicyRawEventKind,
     orig: IpAddr,
     resp: IpAddr,
+    new: NewFields,
 ) -> Option<Vec<u8>> {
     let any: IpAddr = "0.0.0.0".parse().expect("valid address");
+    let ipv6 = "2001:db8::1".parse().expect("valid address");
+    let origin = new.or_empty(capture_origin());
     Some(match kind {
-        PolicyRawEventKind::Conn => record!(Conn, orig, resp, {
+        PolicyRawEventKind::Conn => record!(Conn, orig, resp, origin, {
             conn_state: "SF".into(),
             service: "-".into(),
             orig_bytes: 7,
             resp_bytes: 8,
+            continued: new.or_empty(true),
+            orig_missed_bytes: new.or_empty(3),
+            resp_missed_bytes: new.or_empty(4),
         }),
-        PolicyRawEventKind::Dns => record!(Dns, orig, resp, {
+        PolicyRawEventKind::Dns => record!(Dns, orig, resp, origin, {
             query: "example.com".into(),
             trans_id: 1,
             rtt: 1,
@@ -103,7 +141,7 @@ pub(super) fn network_record(
             additionals: Vec::new(),
             edns: None,
         }),
-        PolicyRawEventKind::MalformedDns => record!(MalformedDns, orig, resp, {
+        PolicyRawEventKind::MalformedDns => record!(MalformedDns, orig, resp, origin, {
             trans_id: 1,
             flags: 0,
             question_count: 1,
@@ -117,7 +155,7 @@ pub(super) fn network_record(
             query_body: vec![vec![1, 2]],
             resp_body: Vec::new(),
         }),
-        PolicyRawEventKind::Http => record!(Http, orig, resp, {
+        PolicyRawEventKind::Http => record!(Http, orig, resp, origin, {
             method: "GET".into(),
             host: "example.com".into(),
             uri: "/".into(),
@@ -134,8 +172,8 @@ pub(super) fn network_record(
             content_encoding: String::new(),
             content_type: "text/html".into(),
             cache_control: String::new(),
-            filenames: Vec::new(),
-            mime_types: Vec::new(),
+            filenames: new.or_empty(vec!["index.html".into()]),
+            mime_types: new.or_empty(vec!["text/html".into()]),
             body: Vec::new(),
             state: String::new(),
             request_header_names: Vec::new(),
@@ -144,9 +182,10 @@ pub(super) fn network_record(
             accept_encoding: String::new(),
             accept_language: String::new(),
             pragma: String::new(),
+            file_sha256: new.or_empty(vec![SHA256.into()]),
         }),
-        PolicyRawEventKind::Rdp => record!(Rdp, orig, resp, { cookie: "c".into() }),
-        PolicyRawEventKind::Smtp => record!(Smtp, orig, resp, {
+        PolicyRawEventKind::Rdp => record!(Rdp, orig, resp, origin, { cookie: "c".into() }),
+        PolicyRawEventKind::Smtp => record!(Smtp, orig, resp, origin, {
             mailfrom: "a@example.com".into(),
             date: String::new(),
             from: "a@example.com".into(),
@@ -154,15 +193,16 @@ pub(super) fn network_record(
             subject: "s".into(),
             agent: String::new(),
             state: String::new(),
+            message_sha256: new.or_empty(SHA256.into()),
         }),
-        PolicyRawEventKind::Ntlm => record!(Ntlm, orig, resp, {
+        PolicyRawEventKind::Ntlm => record!(Ntlm, orig, resp, origin, {
             protocol: "ntlm".into(),
             username: "u".into(),
             hostname: "h".into(),
             domainname: "d".into(),
             success: "true".into(),
         }),
-        PolicyRawEventKind::Kerberos => record!(Kerberos, orig, resp, {
+        PolicyRawEventKind::Kerberos => record!(Kerberos, orig, resp, origin, {
             client_time: 1,
             server_time: 2,
             error_code: 0,
@@ -178,7 +218,7 @@ pub(super) fn network_record(
             enc_part_etype: None,
             ticket_etype: None,
         }),
-        PolicyRawEventKind::Ssh => record!(Ssh, orig, resp, {
+        PolicyRawEventKind::Ssh => record!(Ssh, orig, resp, origin, {
             client: "c".into(),
             server: "s".into(),
             cipher_alg: String::new(),
@@ -193,16 +233,30 @@ pub(super) fn network_record(
             client_shka: String::new(),
             server_shka: String::new(),
         }),
-        PolicyRawEventKind::DceRpc => record!(DceRpc, orig, resp, {
+        PolicyRawEventKind::DceRpc => record!(DceRpc, orig, resp, origin, {
             context: Vec::new(),
             request: vec!["r".into()],
         }),
-        PolicyRawEventKind::Ftp => record!(Ftp, orig, resp, {
+        PolicyRawEventKind::Ftp => record!(Ftp, orig, resp, origin, {
             user: "u".into(),
             password: String::new(),
-            commands: Vec::new(),
+            commands: vec![FtpCommand {
+                command: "RETR".into(),
+                reply_code: "226".into(),
+                reply_msg: "done".into(),
+                data_passive: true,
+                data_orig_addr: orig,
+                data_resp_addr: resp,
+                data_resp_port: 50_000,
+                file: "f".into(),
+                file_size: 1,
+                file_id: "1".into(),
+                time: new.or_empty(1),
+                file_sha256: new.or_empty(SHA256.into()),
+                user: new.or_empty("u".into()),
+            }],
         }),
-        PolicyRawEventKind::Mqtt => record!(Mqtt, orig, resp, {
+        PolicyRawEventKind::Mqtt => record!(Mqtt, orig, resp, origin, {
             protocol: "mqtt".into(),
             version: 4,
             client_id: "c".into(),
@@ -210,16 +264,17 @@ pub(super) fn network_record(
             subscribe: Vec::new(),
             suback_reason: Vec::new(),
         }),
-        PolicyRawEventKind::Ldap => record!(Ldap, orig, resp, {
+        PolicyRawEventKind::Ldap => record!(Ldap, orig, resp, origin, {
             message_id: 1,
             version: 3,
-            opcode: Vec::new(),
+            opcode: new.or_empty(vec!["bind".into()]),
             result: Vec::new(),
             diagnostic_message: Vec::new(),
             object: Vec::new(),
             argument: Vec::new(),
+            times: new.or_empty(vec![1]),
         }),
-        PolicyRawEventKind::Tls => record!(Tls, orig, resp, {
+        PolicyRawEventKind::Tls => record!(Tls, orig, resp, origin, {
             server_name: "example.com".into(),
             alpn_protocol: String::new(),
             ja3: String::new(),
@@ -241,25 +296,43 @@ pub(super) fn network_record(
             issuer_org_unit_name: String::new(),
             issuer_common_name: String::new(),
             last_alert: 0,
+            ja4: new.or_empty("t13d1516h2_8daaf6152771_e5627efa2ab1".into()),
         }),
-        PolicyRawEventKind::Smb => record!(Smb, orig, resp, {
-            command: 0,
+        PolicyRawEventKind::Smb => record!(Smb, orig, resp, origin, {
+            command: 5,
             path: String::new(),
             service: String::new(),
             file_name: "f".into(),
             file_size: 1,
             resource_type: 0,
-            fid: 0,
+            fid: new.or_empty([1; 16]),
             create_time: 0,
             access_time: 0,
             write_time: 0,
             change_time: 0,
+            dialect: new.or_empty(0x0311),
+            status: new.or_empty(0xc000_0022),
+            session_id: new.or_empty(1),
+            tree_id: new.or_empty(2),
+            user: new.or_empty("u".into()),
+            domain: new.or_empty("d".into()),
+            desired_access: new.or_empty(1),
+            create_disposition: new.or_empty(1),
+            create_action: new.or_empty(1),
+            read_bytes: new.or_empty(10),
+            write_bytes: new.or_empty(20),
+            new_file_name: new.or_empty("g".into()),
+            deleted: new.or_empty(true),
+            encrypted: new.or_empty(true),
+            continued: new.or_empty(true),
+            previous_session_id: new.or_empty(3),
+            server_guid: new.or_empty([2; 16]),
         }),
-        PolicyRawEventKind::Nfs => record!(Nfs, orig, resp, {
+        PolicyRawEventKind::Nfs => record!(Nfs, orig, resp, origin, {
             read_files: vec!["r".into()],
             write_files: Vec::new(),
         }),
-        PolicyRawEventKind::Bootp => record!(Bootp, orig, resp, {
+        PolicyRawEventKind::Bootp => record!(Bootp, orig, resp, origin, {
             op: 1,
             htype: 1,
             hops: 0,
@@ -272,7 +345,7 @@ pub(super) fn network_record(
             sname: String::new(),
             file: String::new(),
         }),
-        PolicyRawEventKind::Dhcp => record!(Dhcp, orig, resp, {
+        PolicyRawEventKind::Dhcp => record!(Dhcp, orig, resp, origin, {
             msg_type: 1,
             ciaddr: any,
             yiaddr: any,
@@ -302,8 +375,10 @@ pub(super) fn network_record(
             sname: String::new(),
             file: String::new(),
             ip_ttl: None,
+            option_codes: new.or_empty(vec![53, 55]),
+            max_msg_size: new.or_empty(Some(1500)),
         }),
-        PolicyRawEventKind::Radius => record!(Radius, orig, resp, {
+        PolicyRawEventKind::Radius => record!(Radius, orig, resp, origin, {
             id: 1,
             code: 1,
             resp_code: 2,
@@ -324,6 +399,11 @@ pub(super) fn network_record(
             called_station_id: Vec::new(),
             nas_port_id: Vec::new(),
             acct_session_id: Vec::new(),
+            acct_session_time: new.or_empty(Some(60)),
+            acct_terminate_cause: new.or_empty(Some(1)),
+            framed_ipv6_addrs: new.or_empty(vec![ipv6]),
+            framed_ipv6_prefixes: new.or_empty(vec![(ipv6, 64)]),
+            framed_interface_id: new.or_empty(Some([1; 8])),
         }),
         PolicyRawEventKind::Icmp => bincode::serialize(&Icmp {
             orig_addr: orig,
@@ -341,20 +421,15 @@ pub(super) fn network_record(
             seq_num: 1,
             data_len: 0,
             payload: Vec::new(),
+            origin,
         })
         .expect("a record serializes"),
         _ => return None,
     })
 }
 
-fn conn_record(
-    duration: i64,
-    orig_bytes: u64,
-    resp_bytes: u64,
-    orig_pkts: u64,
-    resp_pkts: u64,
-) -> Vec<u8> {
-    bincode::serialize(&Conn {
+fn conn(duration: i64, orig_bytes: u64, resp_bytes: u64, orig_pkts: u64, resp_pkts: u64) -> Conn {
+    Conn {
         orig_addr: ORIG.parse().unwrap(),
         orig_port: 40_000,
         resp_addr: RESP.parse().unwrap(),
@@ -370,13 +445,17 @@ fn conn_record(
         resp_pkts,
         orig_l2_bytes: 0,
         resp_l2_bytes: 0,
-    })
-    .unwrap()
+        continued: false,
+        orig_missed_bytes: 0,
+        resp_missed_bytes: 0,
+        origin: CaptureOrigin::default(),
+    }
 }
 
-/// Policy kinds with a single-byte discriminant.
+/// Every policy kind. The kinds are not numbered in one block: `SysmonError` is
+/// 285, past the others.
 fn all_policy_kinds() -> Vec<PolicyRawEventKind> {
-    (0..=u32::from(u8::MAX))
+    (0..=u32::from(u16::MAX))
         .filter_map(|n| PolicyRawEventKind::try_from(n).ok())
         .collect()
 }
@@ -386,18 +465,22 @@ fn record_of_each_network_kind_decodes_with_its_addresses() {
     let orig: IpAddr = ORIG.parse().unwrap();
     let resp: IpAddr = RESP.parse().unwrap();
     for kind in NETWORK_KINDS {
-        let bytes = network_record(kind, orig, resp).expect("a network kind has a record");
-        let event = Event::try_new(stream_record(kind).unwrap(), &bytes)
-            .unwrap_or_else(|e| panic!("{kind:?} decodes: {e:#}"));
-        assert_eq!(event.orig_addr(), orig, "{kind:?}");
-        assert_eq!(event.resp_addr(), resp, "{kind:?}");
+        for new in NewFields::ALL {
+            let bytes = network_record(kind, orig, resp, new).expect("a network kind has a record");
+            let event = Event::try_new(stream_record(kind).unwrap(), &bytes)
+                .unwrap_or_else(|e| panic!("{kind:?} ({new:?}) decodes: {e:#}"));
+            assert_eq!(event.orig_addr(), orig, "{kind:?} ({new:?})");
+            assert_eq!(event.resp_addr(), resp, "{kind:?} ({new:?})");
+        }
     }
 }
 
 #[test]
 fn each_network_kind_maps_to_the_stream_kind_of_the_same_name() {
     let mut network = Vec::new();
-    for kind in all_policy_kinds() {
+    let kinds = all_policy_kinds();
+    assert!(kinds.contains(&PolicyRawEventKind::SysmonError));
+    for kind in kinds {
         match stream_record(kind) {
             Ok(record) => {
                 assert_eq!(format!("{record:?}"), format!("{kind:?}"));
@@ -405,7 +488,13 @@ fn each_network_kind_maps_to_the_stream_kind_of_the_same_name() {
             }
             Err(e) => {
                 assert!(
-                    network_record(kind, ORIG.parse().unwrap(), RESP.parse().unwrap()).is_none()
+                    network_record(
+                        kind,
+                        ORIG.parse().unwrap(),
+                        RESP.parse().unwrap(),
+                        NewFields::Empty,
+                    )
+                    .is_none()
                 );
                 assert_eq!(
                     e.to_string(),
@@ -447,6 +536,7 @@ fn non_network_stream_kinds_are_not_decoded() {
         PolicyRawEventKind::Conn,
         ORIG.parse().unwrap(),
         RESP.parse().unwrap(),
+        NewFields::Empty,
     )
     .unwrap();
     for record in [
@@ -461,7 +551,7 @@ fn non_network_stream_kinds_are_not_decoded() {
 
 /// Network stream kinds giganto-client can stream but crusher does not
 /// subscribe to.
-const UNSUBSCRIBED_STREAM_KINDS: [RequestStreamRecord; 8] = [
+const UNSUBSCRIBED_STREAM_KINDS: [RequestStreamRecord; 9] = [
     RequestStreamRecord::Arp,
     RequestStreamRecord::EndpointHostState,
     RequestStreamRecord::TcpSyn,
@@ -470,6 +560,37 @@ const UNSUBSCRIBED_STREAM_KINDS: [RequestStreamRecord; 8] = [
     RequestStreamRecord::Nbns,
     RequestStreamRecord::Ssdp,
     RequestStreamRecord::Dhcpv6,
+    RequestStreamRecord::Ndp,
+];
+
+/// Stream kinds of the records a host reports, in the order of their numbers,
+/// 40 to 64.
+const HOST_RECORD_STREAM_KINDS: [RequestStreamRecord; 25] = [
+    RequestStreamRecord::ProcessCreate,
+    RequestStreamRecord::FileCreateTime,
+    RequestStreamRecord::NetworkConnect,
+    RequestStreamRecord::ProcessTerminate,
+    RequestStreamRecord::ImageLoad,
+    RequestStreamRecord::RegistryValueSet,
+    RequestStreamRecord::RegistryKeyRename,
+    RequestStreamRecord::FileCreateStreamHash,
+    RequestStreamRecord::PipeEvent,
+    RequestStreamRecord::DnsQuery,
+    RequestStreamRecord::ProcessTamper,
+    RequestStreamRecord::FileDeleteDetected,
+    RequestStreamRecord::DriverLoad,
+    RequestStreamRecord::CreateRemoteThread,
+    RequestStreamRecord::RawAccessRead,
+    RequestStreamRecord::ProcessAccess,
+    RequestStreamRecord::RegistryObjectAddDel,
+    RequestStreamRecord::SysmonServiceStateChange,
+    RequestStreamRecord::SysmonConfigChange,
+    RequestStreamRecord::SysmonError,
+    RequestStreamRecord::WindowsEventLog,
+    RequestStreamRecord::Journald,
+    RequestStreamRecord::Auditd,
+    RequestStreamRecord::Amsi,
+    RequestStreamRecord::EndpointVerdict,
 ];
 
 #[test]
@@ -488,11 +609,32 @@ fn unsubscribed_stream_kinds_are_rejected_without_decoding() {
 }
 
 #[test]
+fn host_record_stream_kinds_are_rejected_without_decoding() {
+    assert!(
+        HOST_RECORD_STREAM_KINDS
+            .into_iter()
+            .map(u32::from)
+            .eq(40..=64)
+    );
+    // Empty input, for the same reason as above.
+    for record in HOST_RECORD_STREAM_KINDS {
+        let Err(e) = Event::try_new(record, &[]) else {
+            panic!("{record:?} is rejected");
+        };
+        assert_eq!(
+            e.to_string(),
+            format!("{record:?} is not a network raw event kind"),
+        );
+    }
+}
+
+#[test]
 fn no_policy_kind_maps_to_an_unsubscribed_stream_kind() {
     for kind in all_policy_kinds() {
         if let Ok(record) = stream_record(kind) {
             assert!(
-                !UNSUBSCRIBED_STREAM_KINDS.contains(&record),
+                !UNSUBSCRIBED_STREAM_KINDS.contains(&record)
+                    && !HOST_RECORD_STREAM_KINDS.contains(&record),
                 "{kind:?} maps to {record:?}"
             );
         }
@@ -558,28 +700,69 @@ fn hourly_policy(
 #[test]
 fn count_adds_one_per_raw_event_of_every_network_kind() {
     for kind in NETWORK_KINDS {
-        let record = network_record(kind, ORIG.parse().unwrap(), RESP.parse().unwrap()).unwrap();
-        let events = vec![record; 3];
-        let series = closed_window(&hourly_policy(kind, Measure::Count), &events);
-        assert_eq!(series, [3.0, 0.0, 0.0, 0.0], "{kind:?}");
+        for new in NewFields::ALL {
+            let record =
+                network_record(kind, ORIG.parse().unwrap(), RESP.parse().unwrap(), new).unwrap();
+            let events = vec![record; 3];
+            let series = closed_window(&hourly_policy(kind, Measure::Count), &events);
+            assert_eq!(series, [3.0, 0.0, 0.0, 0.0], "{kind:?} ({new:?})");
+        }
+    }
+}
+
+/// Checks that `conns` count as `count` events and that the sum of each
+/// [`ConnField`] over them is the one in `sums`.
+fn assert_count_and_sums(conns: &[Conn], count: f64, sums: [(ConnField, f64); 5]) {
+    let events: Vec<_> = conns
+        .iter()
+        .map(|conn| bincode::serialize(conn).unwrap())
+        .collect();
+    let measures = sums.map(|(field, sum)| (Measure::Sum(field), sum));
+    for (measure, expected) in [(Measure::Count, count)].into_iter().chain(measures) {
+        let policy = hourly_policy(PolicyRawEventKind::Conn, measure);
+        let series = closed_window(&policy, &events);
+        assert_eq!(series, [expected, 0.0, 0.0, 0.0], "{measure:?}: {conns:?}");
     }
 }
 
 #[test]
-fn sum_adds_the_matching_conn_field() {
-    let events = [
-        conn_record(1_000, 10, 100, 1_000_000, 10_000_000),
-        conn_record(2_000, 20, 200, 2_000_000, 20_000_000),
+fn conn_count_and_sums_do_not_depend_on_the_new_fields() {
+    let first = conn(1_000, 10, 100, 1_000_000, 10_000_000);
+    let second = conn(2_000, 20, 200, 2_000_000, 20_000_000);
+    let changes: [fn(Conn) -> Conn; 5] = [
+        |conn| conn,
+        |conn| Conn {
+            continued: true,
+            ..conn
+        },
+        |conn| Conn {
+            orig_missed_bytes: 5,
+            resp_missed_bytes: 50,
+            ..conn
+        },
+        |conn| Conn {
+            origin: capture_origin(),
+            ..conn
+        },
+        |conn| Conn {
+            continued: true,
+            orig_missed_bytes: 5,
+            resp_missed_bytes: 50,
+            origin: capture_origin(),
+            ..conn
+        },
     ];
-    for (field, expected) in [
-        (ConnField::Duration, 3_000.0),
-        (ConnField::OrigBytes, 30.0),
-        (ConnField::RespBytes, 300.0),
-        (ConnField::OrigPkts, 3_000_000.0),
-        (ConnField::RespPkts, 30_000_000.0),
-    ] {
-        let policy = hourly_policy(PolicyRawEventKind::Conn, Measure::Sum(field));
-        let series = closed_window(&policy, &events);
-        assert_eq!(series, [expected, 0.0, 0.0, 0.0], "{field:?}");
+    for change in changes {
+        assert_count_and_sums(
+            &[first.clone(), change(second.clone())],
+            2.0,
+            [
+                (ConnField::Duration, 3_000.0),
+                (ConnField::OrigBytes, 30.0),
+                (ConnField::RespBytes, 300.0),
+                (ConnField::OrigPkts, 3_000_000.0),
+                (ConnField::RespPkts, 30_000_000.0),
+            ],
+        );
     }
 }
