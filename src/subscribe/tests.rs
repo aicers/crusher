@@ -39,6 +39,7 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
+use self::bundle::LogCapture;
 use super::time_series::TimeSeries;
 use super::*;
 use crate::cancellation::{CancellationCoordinator, CancellationPhase};
@@ -2150,6 +2151,99 @@ async fn reconnect_stores_the_old_connections_writes_before_the_new_ones() {
     shutdown.notify_one();
     ingest_handle.await.expect("ingest server joins");
     INGEST_CHANNEL.write().await.clear();
+}
+
+/// The data store closes the first connection during the QUIC handshake. The
+/// ingest control waits [`SERVER_RETRY_INTERVAL`] and connects again.
+///
+/// The clock is paused only to jump over that wait. While it is paused, an
+/// idle runtime skips to its next timer, which could time out a connection
+/// whose packets are still on their way.
+#[serial]
+#[tokio::test(flavor = "current_thread")]
+async fn ingest_control_retries_after_a_close_during_the_handshake() {
+    let server = Endpoint::server(
+        config_server(),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+    )
+    .expect("data store endpoint");
+    let ingest_addr = server.local_addr().expect("data store address");
+    let endpoint = client::config(&cert_key()).expect("client endpoint");
+    let coordinator = CancellationCoordinator::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (policy_handle, actor_task) =
+        spawn_policy_actor(dir.path().join("timestamps.json"), &coordinator)
+            .await
+            .unwrap();
+    let logs = LogCapture::start();
+    let (series_send, series_recv) = async_channel::unbounded();
+    let control = tokio::spawn({
+        let coordinator = coordinator.clone();
+        async move {
+            let result = ingest_connection_control(
+                series_recv,
+                ingest_addr,
+                HOST,
+                &endpoint,
+                REQUIRED_GIGANTO_VERSION,
+                policy_handle,
+                Arc::new(Notify::new()),
+                coordinator,
+            )
+            .await;
+            (result, endpoint)
+        }
+    });
+
+    // Dropping a connection that is still in its handshake closes it. Unlike
+    // `Incoming::refuse`, this keeps its state on the server, so that a late
+    // packet of this attempt is not taken for a new one.
+    let first = timeout(TEST_TIMEOUT, server.accept())
+        .await
+        .expect("crusher connects")
+        .expect("the data store endpoint is open");
+    drop(first.accept().expect("the first attempt is accepted"));
+
+    // The control starts its wait in the same poll that logs this line.
+    let retry = format!("Retry connection to {ingest_addr} after {SERVER_RETRY_INTERVAL} seconds.");
+    timeout(TEST_TIMEOUT, async {
+        while logs.count(&retry) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("crusher announces the retry");
+    assert!(
+        timeout(Duration::from_millis(100), server.accept())
+            .await
+            .is_err(),
+        "crusher waits before it tries again"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(SERVER_RETRY_INTERVAL)).await;
+    tokio::time::resume();
+
+    let connection = timeout(TEST_TIMEOUT, async {
+        let second = server.accept().await.expect("the endpoint is open");
+        let connection = second.await.expect("the second attempt connects");
+        server_handshake(&connection, &format!("={REQUIRED_GIGANTO_VERSION}"))
+            .await
+            .expect("crusher announces the required version");
+        connection
+    })
+    .await
+    .expect("crusher tries again after the wait");
+    assert_eq!(logs.count(&retry), 1, "the second attempt is not retried");
+
+    coordinator.request_cancellation("ingest retry test");
+    let (result, endpoint) = join_test_task("ingest control", control).await;
+    result.expect("ingest control exits cleanly");
+    drop(series_send);
+    assert!(coordinator.wait_for_drain(TEST_TIMEOUT).await);
+    actor_task.await.unwrap().unwrap();
+    drop(connection);
+    endpoint.close(0u32.into(), &[]);
+    server.close(0u32.into(), &[]);
 }
 
 /// A replaced request's sender has written a frame that Giganto received but

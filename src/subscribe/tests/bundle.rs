@@ -294,7 +294,7 @@ impl GigantoStream {
 
 /// Collects the log lines of the current thread while it is alive. A
 /// `current_thread` test runs every task on that thread.
-struct LogCapture {
+pub(super) struct LogCapture {
     lines: Arc<Mutex<Vec<u8>>>,
     _guard: tracing::subscriber::DefaultGuard,
 }
@@ -317,7 +317,7 @@ impl std::io::Write for LogWriter {
 }
 
 impl LogCapture {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let writer = LogWriter(lines.clone());
         let subscriber = tracing_subscriber::fmt()
@@ -330,7 +330,7 @@ impl LogCapture {
         }
     }
 
-    fn count(&self, text: &str) -> usize {
+    pub(super) fn count(&self, text: &str) -> usize {
         let lines = self
             .lines
             .lock()
