@@ -801,6 +801,58 @@ async fn cancellation_ends_the_wait_after_a_truncated_answer(
     giganto.close(0u32.into(), &[]);
 }
 
+/// The connection has already ended when crusher reads the early end of the
+/// answer. That is a lost connection at once, with no wait and no warning of one.
+#[rstest]
+#[serial]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_ended_connection_is_not_waited_for(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+) {
+    let network = MemoryNetwork::default();
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config_server()));
+    let mut endpoint = network.attach(CRUSHER_ADDR, Duration::ZERO, None);
+    endpoint.set_default_client_config(
+        client::client_config(&cert_key()).expect("client configuration"),
+    );
+    let logs = LogCapture::start();
+    let connecting_since = Instant::now();
+    let connecting = endpoint
+        .connect(GIGANTO_ADDR, HOST)
+        .expect("the server name is valid");
+    let (connection, crusher) = tokio::join!(accept(&giganto), connecting);
+    let crusher = crusher.expect("the QUIC handshake completes");
+
+    let mut handshake = std::pin::pin!(version_handshake(
+        &crusher,
+        REQUIRED_GIGANTO_VERSION,
+        path,
+        connecting_since,
+    ));
+    // Crusher sends its version and then reads nothing until the connection has
+    // ended.
+    timeout(Duration::ZERO, &mut handshake)
+        .await
+        .expect_err("there is no answer yet");
+    truncate_answer(&connection).await;
+    connection.close(0u32.into(), b"restarting");
+    crusher.closed().await;
+
+    let ended_at = Instant::now();
+    let error = handshake.await.expect_err("the answer is incomplete");
+    assert!(
+        matches!(
+            error,
+            HandshakeError::ConnectionLost(ConnectionError::ApplicationClosed(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(ended_at.elapsed(), Duration::ZERO);
+    assert_eq!(logs.count(EARLY_END), 0, "there is nothing to wait for");
+    endpoint.close(0u32.into(), &[]);
+    giganto.close(0u32.into(), &[]);
+}
+
 /// Giganto answers completely at the first try. The control goes on without a
 /// warning about the answer.
 #[rstest]

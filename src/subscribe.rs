@@ -1201,16 +1201,18 @@ async fn version_handshake(
 ) -> Result<(SendStream, RecvStream), HandshakeError> {
     let result = client_handshake(conn, version).await;
     if matches!(result, Err(HandshakeError::ConnectionClosed)) {
+        if let Some(error) = conn.close_reason() {
+            return Err(HandshakeError::ConnectionLost(error));
+        }
         let ended_at = Instant::now();
         let deadline = stream_end_deadline(connecting_since, ended_at);
-        if conn.close_reason().is_none() {
-            warn!(
-                "Giganto's version answer on the {path} connection to {} ended early. Waiting \
-                 up to {} seconds for the connection to end.",
-                conn.remote_address(),
-                deadline.duration_since(ended_at).as_secs_f64().ceil(),
-            );
-        }
+        let server = conn.remote_address();
+        let max_wait = deadline.duration_since(ended_at).as_secs_f64().ceil();
+        let notice = format!(
+            "Giganto's version answer on the {path} connection to {server} ended early. \
+             Waiting up to {max_wait} seconds for the connection to end."
+        );
+        warn!("{notice}");
         if let Ok(error) = timeout_at(deadline, conn.closed()).await {
             return Err(HandshakeError::ConnectionLost(error));
         }
