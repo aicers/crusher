@@ -1,6 +1,7 @@
 mod bundle;
 mod records;
 mod regression;
+mod version_handshake;
 
 use std::collections::HashMap;
 use std::time::Duration;
