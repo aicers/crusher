@@ -74,12 +74,6 @@ async fn join_test_task<T>(name: &str, mut task: tokio::task::JoinHandle<T>) -> 
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ConnectionPath {
-    Ingest,
-    Publish,
-}
-
 type PeerCertEvent = (ConnectionPath, Vec<u8>);
 
 /// Selects how the fake publish server emits inbound uni streams in

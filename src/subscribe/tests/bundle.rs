@@ -331,11 +331,24 @@ impl LogCapture {
     }
 
     pub(super) fn count(&self, text: &str) -> usize {
+        self.text().matches(text).count()
+    }
+
+    /// Returns the lines that contain `text`.
+    pub(super) fn lines_with(&self, text: &str) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn text(&self) -> String {
         let lines = self
             .lines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        String::from_utf8_lossy(&lines).matches(text).count()
+        String::from_utf8_lossy(&lines).into_owned()
     }
 }
 

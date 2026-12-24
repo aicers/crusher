@@ -36,6 +36,9 @@ const LONG_DELAY: Duration = Duration::from_secs(6);
 /// it ended its answer, counted from the end of the answer.
 const JUST_BEFORE_USUAL_REPORT: Duration = PEER_LOSS_TIMEOUT.saturating_sub(Duration::from_secs(1));
 
+/// What only the warning about an answer that ended early says.
+const EARLY_END: &str = "ended early";
+
 /// How long a test on the paused clock waits for what must happen at some
 /// point. It is longer than any wait for the loss of a connection.
 const PAUSED_TEST_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -479,6 +482,7 @@ async fn control_retries_when_giganto_disappears_without_a_close(
         network.detach(GIGANTO_ADDR);
         connection.close(0u32.into(), b"lost");
         assert_eq!(run.logs.count(&run.retry), loss - 1, "no loss is known yet");
+        assert_eq!(run.logs.count(EARLY_END), loss, "one wait is one warning");
 
         // The Giganto that comes back knows nothing of the lost connection.
         giganto = network.attach(GIGANTO_ADDR, next_delay, Some(config_server()));
@@ -500,6 +504,11 @@ async fn control_retries_when_giganto_disappears_without_a_close(
         run.logs.count("Retry"),
         2,
         "a connection made is not retried"
+    );
+    assert_eq!(
+        run.logs.count(EARLY_END),
+        2,
+        "a complete answer is not warned about"
     );
     assert!(
         timeout(Duration::ZERO, run.connection_notify.notified())
@@ -673,8 +682,9 @@ async fn control_retries_a_loss_despite_a_late_packet(
 }
 
 /// Giganto ends its answer early and keeps the connection open. The control
-/// ends without a retry at the deadline fixed when the stream ended, whether
-/// Giganto only answers keep-alives or sends its own.
+/// warns once, as its wait begins, how long that can take, and ends without a
+/// retry at the deadline fixed when the stream ended, whether Giganto only
+/// answers keep-alives or sends its own.
 #[rstest]
 #[serial]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -694,13 +704,42 @@ async fn control_ends_after_a_truncated_answer_on_a_live_connection(
     let incoming = giganto.accept().await.expect("the endpoint is open");
     let connection = incoming.await.expect("the QUIC handshake completes");
     let ended_at = truncate_answer(&connection).await;
+    let deadline = stream_end_deadline(started_at, ended_at + delay);
+
+    assert!(!run.control.is_finished(), "the control waits");
+    let warnings = run.logs.lines_with(EARLY_END);
+    let [warning] = warnings.as_slice() else {
+        panic!("one wait is one warning: {warnings:?}");
+    };
+    assert!(warning.contains(" WARN "), "{warning}");
+    let connection_name = match path {
+        ConnectionPath::Ingest => "ingest connection",
+        ConnectionPath::Publish => "publish connection",
+    };
+    assert!(
+        warning.contains(&format!(
+            "Giganto's version answer on the {connection_name} to {GIGANTO_ADDR} ended early."
+        )),
+        "{warning}"
+    );
+    let max_wait: u64 = warning
+        .split_once("Waiting up to ")
+        .and_then(|(_, rest)| rest.strip_suffix(" seconds for the connection to end."))
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or_else(|| panic!("the warning gives whole seconds: {warning}"));
+    // Rounding up adds less than a second.
+    let expected_wait = deadline - (ended_at + delay);
+    assert!(
+        Duration::from_secs(max_wait).abs_diff(expected_wait) <= Duration::from_secs(1),
+        "{warning}, not {expected_wait:?}"
+    );
 
     // Only crusher closes the connection.
     timeout(PAUSED_TEST_TIMEOUT, connection.closed())
         .await
         .expect("the control gives the connection up");
     // The end of the stream and crusher's close each cross the path once.
-    let expected = stream_end_deadline(started_at, ended_at + delay) + delay;
+    let expected = deadline + delay;
     let tolerance = Duration::from_secs(1);
     let now = Instant::now();
     assert!(
@@ -714,6 +753,7 @@ async fn control_ends_after_a_truncated_answer_on_a_live_connection(
         0,
         "a live connection is not retried"
     );
+    assert_eq!(run.logs.count(EARLY_END), 1, "one wait is one warning");
     let error = run.finish().await.expect_err("the control fails");
     let message = format!("{error:#}");
     assert!(
@@ -759,6 +799,28 @@ async fn cancellation_ends_the_wait_after_a_truncated_answer(
     run.control = tokio::spawn(async { Ok(()) });
     run.finish().await.unwrap();
     giganto.close(0u32.into(), &[]);
+}
+
+/// Giganto answers completely at the first try. The control goes on without a
+/// warning about the answer.
+#[rstest]
+#[serial]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_does_not_warn_about_a_complete_answer(
+    #[values(ConnectionPath::Ingest, ConnectionPath::Publish)] path: ConnectionPath,
+) {
+    let network = MemoryNetwork::default();
+    let giganto = network.attach(GIGANTO_ADDR, SHORT_DELAY, Some(config_server()));
+    let run = ControlRun::start_on(&network, path).await;
+    let connection = accept(&giganto).await;
+    let peer = serve_resumed(path, connection).await;
+
+    run.coordinator.request_cancellation("complete answer test");
+    let warnings = run.logs.lines_with(EARLY_END);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    run.finish().await.expect("the control exits cleanly");
+    giganto.close(0u32.into(), &[]);
+    join_test_task("data store connection", peer).await;
 }
 
 /// How a connection fails for a reason that another try does not remove.
@@ -854,6 +916,7 @@ async fn control_ends_without_a_retry_when_refused(
     .await
     .expect("the control ends");
     assert_eq!(run.logs.count("Retry"), 0, "a refusal is not retried");
+    assert_eq!(run.logs.count(EARLY_END), 0, "no answer ended early");
     let error = run.finish().await.expect_err("the control fails");
     let message = format!("{error:#}");
     if let Some(cause) = refusal.cause() {

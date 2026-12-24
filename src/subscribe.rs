@@ -7,6 +7,7 @@ use std::task::Poll;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
+    fmt,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     sync::Arc,
@@ -1127,6 +1128,22 @@ fn allow_inbound_streams(conn: &Connection, requested: u64) {
     conn.set_max_concurrent_uni_streams(limit);
 }
 
+/// Which of the two data store connections a control holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionPath {
+    Ingest,
+    Publish,
+}
+
+impl fmt::Display for ConnectionPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ingest => "ingest",
+            Self::Publish => "publish",
+        })
+    }
+}
+
 async fn ingest_connect(
     endpoint: &Endpoint,
     server_address: SocketAddr,
@@ -1135,7 +1152,7 @@ async fn ingest_connect(
 ) -> Result<Connection> {
     let connecting_since = Instant::now();
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    version_handshake(&conn, version, connecting_since).await?;
+    version_handshake(&conn, version, ConnectionPath::Ingest, connecting_since).await?;
     info!(
         "Connection established to data store ingest server {}",
         server_address
@@ -1151,7 +1168,8 @@ async fn publish_connect(
 ) -> Result<(Connection, SendStream)> {
     let connecting_since = Instant::now();
     let conn = endpoint.connect(server_address, server_name)?.await?;
-    let (send, _) = version_handshake(&conn, version, connecting_since).await?;
+    let (send, _) =
+        version_handshake(&conn, version, ConnectionPath::Publish, connecting_since).await?;
     info!(
         "Connection established to data store publish server {}",
         server_address
@@ -1159,8 +1177,8 @@ async fn publish_connect(
     Ok((conn, send))
 }
 
-/// Performs the version handshake on `conn`, which crusher began to open at
-/// `connecting_since`.
+/// Performs the version handshake on `conn`, the connection of `path`, which
+/// crusher began to open at `connecting_since`.
 ///
 /// giganto-client reports an answer whose stream ended early as
 /// [`HandshakeError::ConnectionClosed`], whether or not the connection was
@@ -1172,15 +1190,27 @@ async fn publish_connect(
 /// close may never arrive: QUIC then reports the loss only once its idle timeout
 /// has passed. Until [`stream_end_deadline`], nothing but that report decides.
 /// In particular, a packet that arrives does not show that Giganto is still
-/// there: it may have been on its way when Giganto disappeared.
+/// there: it may have been on its way when Giganto disappeared. The wait can
+/// take minutes, so it is announced once, unless the connection has already
+/// ended and there is nothing to wait for.
 async fn version_handshake(
     conn: &Connection,
     version: &str,
+    path: ConnectionPath,
     connecting_since: Instant,
 ) -> Result<(SendStream, RecvStream), HandshakeError> {
     let result = client_handshake(conn, version).await;
     if matches!(result, Err(HandshakeError::ConnectionClosed)) {
-        let deadline = stream_end_deadline(connecting_since, Instant::now());
+        let ended_at = Instant::now();
+        let deadline = stream_end_deadline(connecting_since, ended_at);
+        if conn.close_reason().is_none() {
+            warn!(
+                "Giganto's version answer on the {path} connection to {} ended early. Waiting \
+                 up to {} seconds for the connection to end.",
+                conn.remote_address(),
+                deadline.duration_since(ended_at).as_secs_f64().ceil(),
+            );
+        }
         if let Ok(error) = timeout_at(deadline, conn.closed()).await {
             return Err(HandshakeError::ConnectionLost(error));
         }
