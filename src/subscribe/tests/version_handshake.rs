@@ -402,8 +402,11 @@ async fn cancellation_ends_the_wait_after_a_loss_during_the_version_handshake(
 ///
 /// The loss is reported after `reported`, counted from the end of the stream:
 ///
-/// - Giganto disappears at once, with the end of crusher's stream not
-///   acknowledged. Sending it was what restarted the idle timeout last.
+/// - Giganto disappears at once, as a rule with the end of crusher's stream not
+///   acknowledged. Sending it was what restarted the idle timeout last. Now and
+///   then quinn, which skips a packet number at random, skips the one before it.
+///   Giganto then acknowledges it without delay, and the loss is reported as in
+///   the next case.
 /// - Giganto acknowledges that too and then disappears. The keep-alive it does
 ///   not answer restarts the idle timeout.
 /// - Giganto disappears at once on a slow path, where three probe timeouts
@@ -417,7 +420,7 @@ async fn cancellation_ends_the_wait_after_a_loss_during_the_version_handshake(
 #[case::at_once(
     SHORT_DELAY,
     Duration::ZERO,
-    MAX_IDLE_TIMEOUT..MAX_IDLE_TIMEOUT + Duration::from_secs(1)
+    MAX_IDLE_TIMEOUT..PEER_LOSS_TIMEOUT + Duration::from_secs(1)
 )]
 #[case::before_a_keep_alive(
     SHORT_DELAY,
