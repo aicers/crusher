@@ -11,13 +11,14 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use giganto_client::ingest::network::CaptureOrigin;
+use review_protocol::types::{PolicySiteRow, SensorSiteRow, SensorSites};
 use serde::{Deserialize, Serialize};
 
 use super::{
     CloseTimer, ConnField, CounterpartScope, Duration, GeneratorFrame, GroupByUnit,
-    HostNetworkGroup, Measure, PolicyRawEventKind, PublishBehavior, TimeSeriesGenerationPolicy,
-    cert_key, cleanup_test_resources, setup_request_client, spawn_subscribe_client_with_timer,
-    start_window_servers_with,
+    HostNetworkGroup, Measure, PolicyRawEventKind, PublishBehavior, SiteMap,
+    TimeSeriesGenerationPolicy, cert_key, cleanup_test_resources, setup_request_client,
+    spawn_subscribe_client_with_timer, start_window_servers_with,
 };
 use crate::cancellation::CancellationCoordinator;
 use crate::subscribe::tests::FakeGigantoServer;
@@ -38,6 +39,7 @@ const INPUTS: [&str; 6] = [
 /// The inputs with events that arrive after a later window's events.
 const LATE_INPUTS: [&str; 1] = ["late_event"];
 const POLICY_ID: u32 = 1;
+const SENSOR: &str = "sensor";
 const DAY_NANOS: i64 = 86_400_000_000_000;
 /// Long enough that no window of a test run is written for an idle stream.
 const NEVER: Duration = Duration::from_secs(3600);
@@ -108,10 +110,33 @@ fn policy(input: &Input) -> TimeSeriesGenerationPolicy {
         utc_offset: input.utc_offset,
         src_ip: None,
         dst_ip: None,
-        sensors: vec!["sensor".to_string()],
+        sensors: vec![SENSOR.to_string()],
         time_series_type: None,
         internal_networks: HostNetworkGroup::default(),
+        site_rows: Vec::new(),
+        site_map: SiteMap::default(),
     }
+}
+
+/// `policy` with site rows and a map that put it and its sensor in one site.
+fn in_one_site(mut policy: TimeSeriesGenerationPolicy) -> TimeSeriesGenerationPolicy {
+    policy.site_rows = vec![PolicySiteRow {
+        from: i64::MIN,
+        site: "site".to_string(),
+    }];
+    policy.site_map = SiteMap {
+        default_site: Some("default".to_string()),
+        sensors: vec![SensorSites {
+            sensor: SENSOR.to_string(),
+            rows: vec![SensorSiteRow {
+                from: i64::MIN,
+                site: "site".to_string(),
+                channels: Vec::new(),
+            }],
+        }],
+        policies: Vec::new(),
+    };
+    policy
 }
 
 /// Encodes `event` as the giganto-client record of `kind`.
@@ -243,15 +268,15 @@ fn read_expected(name: &str) -> Vec<StoredWindow> {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("parsing {path}: {e}"))
 }
 
-/// Runs crusher over `input` and returns, per Giganto key, the window value
-/// written last.
+/// Runs crusher over `input` with `policy` and returns, per Giganto key, the
+/// window value written last.
 ///
 /// Two events far after the input follow it. The first passes the input's
 /// last window, which closes; the second passes the first one's window, whose
 /// write, after every write of the input on the same ingest stream, ends the
 /// run. Nothing is closed by the timer, so the result depends only on the
 /// events' order.
-async fn run(input: &Input) -> Vec<StoredWindow> {
+async fn run(input: &Input, policy: TimeSeriesGenerationPolicy) -> Vec<StoredWindow> {
     let last = input
         .events
         .iter()
@@ -280,10 +305,7 @@ async fn run(input: &Input) -> Vec<StoredWindow> {
     let coordinator = CancellationCoordinator::new();
     let (review, actor_task, _, _dir, policy_handle) =
         setup_request_client(None, &coordinator).await;
-    policy_handle
-        .replace_policies(vec![policy(input)])
-        .await
-        .unwrap();
+    policy_handle.replace_policies(vec![policy]).await.unwrap();
     let client_handle = spawn_subscribe_client_with_timer(
         &cert_key(),
         actor_task,
@@ -328,7 +350,7 @@ async fn run(input: &Input) -> Vec<StoredWindow> {
 async fn ungrouped_policies_store_what_0_12_4_stored() {
     for name in INPUTS {
         let input = read_input(name);
-        let stored = run(&input).await;
+        let stored = run(&input, policy(&input)).await;
         let expected = read_expected(name);
         if !LATE_INPUTS.contains(&name) {
             assert_eq!(stored, expected, "{name}");
@@ -352,5 +374,19 @@ async fn ungrouped_policies_store_what_0_12_4_stored() {
                 "{name}: {stored:?} has a value smaller than {expected:?}"
             );
         }
+    }
+}
+
+/// A policy whose site is that of everything it receives stores what one
+/// without site rows does.
+#[serial_test::serial]
+#[tokio::test]
+async fn one_site_stores_the_same_as_no_site() {
+    for name in INPUTS {
+        let input = read_input(name);
+        let without = run(&input, policy(&input)).await;
+        let with = run(&input, in_one_site(policy(&input))).await;
+        assert!(!without.is_empty(), "{name}");
+        assert_eq!(with, without, "{name}");
     }
 }

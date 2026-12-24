@@ -6,7 +6,10 @@ use std::net::IpAddr;
 use giganto_client::ingest::network::{
     CaptureOrigin, DnsRecordData, DnsResourceRecord, FtpCommand,
 };
-use review_protocol::types::{ConnField, Measure, RawEventKind as PolicyRawEventKind};
+use review_protocol::types::{
+    ChannelSite, ConnField, Measure, PolicySiteRow, RawEventKind as PolicyRawEventKind,
+    SensorSiteRow, SensorSites, SiteMap,
+};
 use tokio::time::{Duration, Instant};
 
 use super::{SECS_PER_MINUTE, new_policy};
@@ -461,7 +464,7 @@ fn all_policy_kinds() -> Vec<PolicyRawEventKind> {
 }
 
 #[test]
-fn record_of_each_network_kind_decodes_with_its_addresses() {
+fn record_of_each_network_kind_decodes_with_its_addresses_and_origin() {
     let orig: IpAddr = ORIG.parse().unwrap();
     let resp: IpAddr = RESP.parse().unwrap();
     for kind in NETWORK_KINDS {
@@ -471,6 +474,11 @@ fn record_of_each_network_kind_decodes_with_its_addresses() {
                 .unwrap_or_else(|e| panic!("{kind:?} ({new:?}) decodes: {e:#}"));
             assert_eq!(event.orig_addr(), orig, "{kind:?} ({new:?})");
             assert_eq!(event.resp_addr(), resp, "{kind:?} ({new:?})");
+            assert_eq!(
+                *event.origin(),
+                new.or_empty(capture_origin()),
+                "{kind:?} ({new:?})"
+            );
         }
     }
 }
@@ -525,6 +533,8 @@ fn non_network_kinds_are_not_converted() {
         PolicyRawEventKind::SysmonError,
         PolicyRawEventKind::Amsi,
         PolicyRawEventKind::Etw,
+        PolicyRawEventKind::HostState,
+        PolicyRawEventKind::EndpointVerdict,
     ] {
         assert!(stream_record(kind).is_err(), "{kind:?}");
     }
@@ -656,7 +666,8 @@ fn closed_window(
         generation: None,
     };
     let mut builder = WindowBuilder::try_new(policy, run, 1).unwrap();
-    let stream = builder.open_stream().unwrap();
+    let stream = 0;
+    assert!(builder.open_stream(stream));
     let clock = PassClock {
         wall_secs: i64::MIN,
         now: Instant::now(),
@@ -707,6 +718,43 @@ fn count_adds_one_per_raw_event_of_every_network_kind() {
             let series = closed_window(&hourly_policy(kind, Measure::Count), &events);
             assert_eq!(series, [3.0, 0.0, 0.0, 0.0], "{kind:?} ({new:?})");
         }
+    }
+}
+
+/// An event of every network kind is judged by the input port and the channel
+/// VLAN it carries itself: with its own channel alone in the policy's site, the
+/// filled record counts and the one without a channel does not.
+#[test]
+fn every_network_kind_is_judged_by_its_own_origin() {
+    let origin = capture_origin();
+    for kind in NETWORK_KINDS {
+        let mut policy = hourly_policy(kind, Measure::Count);
+        policy.site_rows = vec![PolicySiteRow {
+            from: i64::MIN,
+            site: "here".into(),
+        }];
+        policy.site_map = SiteMap {
+            default_site: None,
+            sensors: vec![SensorSites {
+                sensor: policy.sensors[0].clone(),
+                rows: vec![SensorSiteRow {
+                    from: i64::MIN,
+                    site: "there".into(),
+                    channels: vec![ChannelSite {
+                        input_port: origin.input_port.clone(),
+                        channel_vlan: origin.channel_vlan,
+                        site: "here".into(),
+                    }],
+                }],
+            }],
+            policies: Vec::new(),
+        };
+        let [empty, filled] = NewFields::ALL.map(|new| {
+            network_record(kind, ORIG.parse().unwrap(), RESP.parse().unwrap(), new).unwrap()
+        });
+        let events = [empty.clone(), filled.clone(), empty, filled];
+        let series = closed_window(&policy, &events);
+        assert_eq!(series, [2.0, 0.0, 0.0, 0.0], "{kind:?}");
     }
 }
 

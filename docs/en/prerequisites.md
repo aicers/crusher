@@ -2,7 +2,7 @@
 
 ## Compatible Servers
 
-- REview 0.82.0 or higher
+- REview 0.93.0 or higher
 - Giganto 0.42.0 or higher
 
 Both the Manager and Giganto must accept X25519MLKEM768 over TLS 1.3.

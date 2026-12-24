@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use review_protocol::{
-    AgentInfo,
+    AgentMetadata,
     request::Handler as _,
     session::{
         AgentConnector, AgentHandle, AgentIncoming, AgentRunError, AgentTransportOptions,
@@ -304,10 +304,9 @@ impl Client {
             AgentTransportOptions::default(),
             SessionOptions::legacy_compatible(),
         )?;
-        let agent = AgentInfo {
+        let agent = AgentMetadata {
             agent_name: env!("CARGO_PKG_NAME").to_string(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            protocol_version: review_protocol::PROTOCOL_VERSION.to_string(),
             status: self.status,
             addr: address,
             capabilities: BTreeSet::new(),
@@ -523,7 +522,7 @@ mod tests {
     use review_protocol::request::Handler;
     use review_protocol::session::{ApplicationCode, ServerHandle, ServerStream};
     use review_protocol::types::{
-        CounterpartScope, GroupByUnit, HostNetworkGroup, Measure, RawEventKind,
+        CounterpartScope, GroupByUnit, HostNetworkGroup, Measure, RawEventKind, SiteMap,
         TimeSeriesGenerationPolicy,
     };
     use rustls::server::WebPkiClientVerifier;
@@ -579,6 +578,8 @@ mod tests {
             sensors: vec!["test_node".to_string()],
             time_series_type: None,
             internal_networks: HostNetworkGroup::default(),
+            site_rows: Vec::new(),
+            site_map: SiteMap::default(),
         }
     }
 
@@ -1309,7 +1310,7 @@ mod tests {
                 source: Box::new(std::io::Error::other("bad data")),
             },
             SessionError::IncompatibleProtocol {
-                version: review_protocol::PROTOCOL_VERSION.to_string(),
+                version: test_manager::PROTOCOL_VERSION.to_string(),
                 required: "<0.54.0".to_string(),
             },
             SessionError::RemoteRejection("unregistered".to_string()),
@@ -1784,7 +1785,7 @@ log_path = "/tmp/crusher.log"
             ServerListenerOptions {
                 transport: ServerTransportOptions::default(),
                 session: SessionOptions::legacy_compatible(),
-                protocol: ProtocolWindow::new(">=0", "0.49.0").unwrap(),
+                protocol: ProtocolWindow::new("<0.50.0").unwrap(),
                 handshake_timeout: Duration::from_secs(5),
             },
         )

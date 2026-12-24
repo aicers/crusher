@@ -4,7 +4,7 @@ Crusher generates statistics from raw events.
 
 ## Requirements
 
-- REview 0.82.0 or higher
+- REview 0.93.0 or higher
 - Giganto 0.42.0 or higher
 
 ## Usage

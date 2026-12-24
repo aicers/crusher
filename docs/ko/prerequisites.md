@@ -2,7 +2,7 @@
 
 ## 호환 서버
 
-- REview 0.82.0 이상
+- REview 0.93.0 이상
 - Giganto 0.42.0 이상
 
 Manager와 Giganto 모두 TLS 1.3에서 X25519MLKEM768을 지원해야 합니다.
