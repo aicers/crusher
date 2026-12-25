@@ -4,6 +4,18 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0](https://github.com/aicers/crusher/compare/0.15.0...0.16.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] leave out records from times when a sensor belonged to another customer ([#486](https://github.com/aicers/crusher/pull/486))
+- [**breaking**] count only the records of a time series policy's site ([#479](https://github.com/aicers/crusher/pull/479))
+
+### Other
+
+- *(deps)* update Cargo.lock ([#491](https://github.com/aicers/crusher/pull/491))
+- name the protocol a REview must accept, not a guessed version ([#489](https://github.com/aicers/crusher/pull/489))
+
 ## [0.15.0](https://github.com/aicers/crusher/compare/0.14.0...0.15.0) - 2026-12-25
 
 ### Added
