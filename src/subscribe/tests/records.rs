@@ -8,12 +8,14 @@ use giganto_client::ingest::network::{
 };
 use review_protocol::types::{
     ChannelSite, ConnField, Measure, PolicySiteRow, RawEventKind as PolicyRawEventKind,
-    SensorSiteRow, SensorSites, SiteMap,
+    SensorClosedPeriod, SensorSiteRow, SensorSites, SiteMap,
 };
 use tokio::time::{Duration, Instant};
 
 use super::{SECS_PER_MINUTE, new_policy};
-use crate::subscribe::time_series::{PassClock, RunStart, SECOND_TO_NANO, WindowBuilder};
+use crate::subscribe::time_series::{
+    IngestFrame, PassClock, RunStart, SECOND_TO_NANO, WindowBuilder,
+};
 use crate::subscribe::{
     Bootp, Conn, DceRpc, Dhcp, Dns, Event, Ftp, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt,
     Nfs, Ntlm, Radius, Rdp, RequestStreamRecord, Smb, Smtp, Ssh, Tls, stream_record,
@@ -658,6 +660,22 @@ fn closed_window(
     policy: &review_protocol::types::TimeSeriesGenerationPolicy,
     events: &[Vec<u8>],
 ) -> Vec<f64> {
+    let written = feed(policy, events);
+    let [window] = written.as_slice() else {
+        panic!("an event past the window's grace closes the window: {written:?}");
+    };
+    let [row] = window.rows() else {
+        panic!("an ungrouped window is one row: {window:?}");
+    };
+    row.series.clone()
+}
+
+/// Feeds `events` as [`closed_window`] does and returns the frames the last
+/// event writes.
+fn feed(
+    policy: &review_protocol::types::TimeSeriesGenerationPolicy,
+    events: &[Vec<u8>],
+) -> Vec<IngestFrame> {
     const WINDOW_START: i64 = 1_700_000_000 / 3600 * 3600;
     let record = stream_record(policy.raw_event_kind).unwrap();
     let run = RunStart {
@@ -674,8 +692,8 @@ fn closed_window(
         idle: Duration::from_secs(30),
     };
     let at = |secs: i64| (WINDOW_START + secs) * SECOND_TO_NANO;
-    let mut feed = |timestamp: i64, event: &Event| {
-        builder.receive(stream, timestamp, Instant::now());
+    let mut deliver = |timestamp: i64, event: &Event| {
+        builder.receive(stream, event.start_time(), timestamp, Instant::now());
         let mut written = builder.close_due(&clock);
         written.extend(builder.add(stream, timestamp, event).unwrap());
         written
@@ -683,17 +701,10 @@ fn closed_window(
     for (i, bytes) in events.iter().enumerate() {
         let event = Event::try_new(record, bytes).unwrap();
         let offset = i64::try_from(i).unwrap() * 60;
-        assert!(feed(at(offset), &event).is_empty());
+        assert!(deliver(at(offset), &event).is_empty());
     }
     let next = Event::try_new(record, events.last().unwrap()).unwrap();
-    let written = feed(at(3600 + 901), &next);
-    let [window] = written.as_slice() else {
-        panic!("an event past the window's grace closes the window: {written:?}");
-    };
-    let [row] = window.rows() else {
-        panic!("an ungrouped window is one row: {window:?}");
-    };
-    row.series.clone()
+    deliver(at(3600 + 901), &next)
 }
 
 fn hourly_policy(
@@ -748,6 +759,7 @@ fn every_network_kind_is_judged_by_its_own_origin() {
                 }],
             }],
             policies: Vec::new(),
+            closed_periods: Vec::new(),
         };
         let [empty, filled] = NewFields::ALL.map(|new| {
             network_record(kind, ORIG.parse().unwrap(), RESP.parse().unwrap(), new).unwrap()
@@ -755,6 +767,32 @@ fn every_network_kind_is_judged_by_its_own_origin() {
         let events = [empty.clone(), filled.clone(), empty, filled];
         let series = closed_window(&policy, &events);
         assert_eq!(series, [2.0, 0.0, 0.0, 0.0], "{kind:?}");
+    }
+}
+
+/// An event of every network kind is judged from the start time it carries
+/// itself, 1 in these records: a period up to 1 does not overlap one that ends
+/// much later, and a period from 1 does.
+#[test]
+fn every_network_kind_is_judged_by_its_own_start_time() {
+    for kind in NETWORK_KINDS {
+        let record = network_record(
+            kind,
+            ORIG.parse().unwrap(),
+            RESP.parse().unwrap(),
+            NewFields::Filled,
+        )
+        .unwrap();
+        for (start, end, expected) in [(0, 1, true), (1, 2, false)] {
+            let mut policy = hourly_policy(kind, Measure::Count);
+            policy.site_map.closed_periods = vec![SensorClosedPeriod {
+                sensor: policy.sensors[0].clone(),
+                start,
+                end,
+            }];
+            let written = feed(&policy, std::slice::from_ref(&record));
+            assert_eq!(!written.is_empty(), expected, "{kind:?} [{start}, {end})");
+        }
     }
 }
 

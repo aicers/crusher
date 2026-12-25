@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
-    CounterpartScope, EndpointRole, GroupByUnit, HostNetworkGroup, Measure,
+    CounterpartScope, EndpointRole, GroupByUnit, HostNetworkGroup, Measure, SensorClosedPeriod,
     TimeSeriesGenerationPolicy,
 };
 use serde::Serialize;
@@ -251,8 +251,9 @@ enum Value {
 /// streams, one per sensor, and decides when each window is closed. The index
 /// of a stream is the position of its sensor in the policy's `sensors`.
 ///
-/// Only events of the policy's site are counted. An event of another site
-/// still moves its stream past a window.
+/// Only events of the policy's site are counted, and none from a time in which
+/// its sensor did not belong to the policy's customer (a closed event, see
+/// [`Self::is_closed`]). Either still moves its stream past a window.
 ///
 /// All windows share one boundary grid. A window is due once every stream has
 /// passed it, either by event time or, after its replay end, by being quiet
@@ -272,10 +273,14 @@ enum Value {
 /// once. Each IP row ends with the run's write generation, and after the IP
 /// rows of a window comes its marker under `P`: the number of IP rows and the
 /// generation. A grouped policy closes every window from the request's
-/// checkpoint on, or without one from the window of the first event received,
-/// even one without IP rows, which gets the marker `[0, generation]`. Such a
-/// window closes by the same rule as any other: once every stream has passed
-/// it, by event time or by the idle rule after its replay end.
+/// checkpoint on, or without one from the window of the first event received
+/// that is not closed, even one without IP rows, which gets the marker
+/// `[0, generation]`. Such a window closes by the same rule as any other: once
+/// every stream has passed it, by event time or by the idle rule after its
+/// replay end.
+///
+/// Nothing is written for a window that, when it is due, lies wholly in closed
+/// periods for every sensor of the policy (see [`Self::in_closed_periods`]).
 pub(super) struct WindowBuilder {
     policy: TimeSeriesGenerationPolicy,
     policy_id: String,
@@ -290,6 +295,8 @@ pub(super) struct WindowBuilder {
     current: i64,
     /// The windows from `current` on that have counted events, by start.
     open: BTreeMap<i64, Window>,
+    /// The last window written. A due window for which nothing is written does
+    /// not replace it.
     last_closed: Option<Window>,
     /// Events dropped since the previous close.
     dropped: u64,
@@ -299,7 +306,8 @@ pub(super) struct WindowBuilder {
     /// The internal network in effect from each boundary (a window start, in
     /// seconds) on, by boundary.
     network_changes: Vec<(i64, HostNetworkGroup)>,
-    /// The start of the window of the first event any stream received.
+    /// The start of the window of the first event any stream received that
+    /// was not closed.
     first_event_window: Option<i64>,
     /// The start of the earliest window not yet warned about as due. A grouped
     /// policy's does not move until [`Self::first_event_window`] is known:
@@ -317,7 +325,7 @@ pub(super) struct WindowBuilder {
     generation: Option<u64>,
     /// For a grouped policy, the start of the first window that is closed
     /// even without IP rows: the checkpoint's window for a resumed request,
-    /// else the window of the first event received. `None` until known.
+    /// else [`Self::first_event_window`]. `None` until known.
     marked_from: Option<i64>,
     /// The IP rows of the last closed window corrected or added after its
     /// marker since the previous close, by series id.
@@ -430,10 +438,12 @@ impl WindowBuilder {
         }
     }
 
-    /// Replaces the policy's site rows and site map together. They carry their
-    /// own effective times, so they apply to every event judged from now on,
-    /// also in the windows being built. What has been counted stays, and so
-    /// does the decision on an event a paused stream holds.
+    /// Replaces the policy's site rows and site map together, the closed
+    /// periods of its sensors included. They carry their own effective times,
+    /// so they apply to every event judged from now on, also in the windows
+    /// being built. What has been counted stays, and so does the decision on
+    /// an event a paused stream holds; but nothing is written for a window
+    /// that the new periods close before it is due.
     pub(super) fn change_sites(&mut self, sites: SiteAssignments) {
         self.policy.site_rows = sites.rows;
         self.policy.site_map = sites.map;
@@ -454,9 +464,10 @@ impl WindowBuilder {
 
     /// Records that stream `index` received an event at `timestamp`
     /// (nanoseconds) at the monotonic time `now`, whether or not the event is
-    /// then counted.
-    pub(super) fn receive(&mut self, index: usize, timestamp: i64, now: Instant) {
-        if self.first_event_window.is_none() {
+    /// then counted. `began` is when the event began, in nanoseconds; a
+    /// closed event (see [`Self::is_closed`]) is not the policy's first one.
+    pub(super) fn receive(&mut self, index: usize, began: i64, timestamp: i64, now: Instant) {
+        if self.first_event_window.is_none() && !self.is_closed(index, began, timestamp) {
             self.first_event_window =
                 start_time(&self.policy, timestamp.div_euclid(SECOND_TO_NANO)).ok();
             if self.generation.is_some() && self.marked_from.is_none() {
@@ -519,12 +530,13 @@ impl WindowBuilder {
     /// IP without a row there, its new row followed by the window's marker.
     ///
     /// The checks run in order. An event rejected by the policy's address
-    /// filter or of another site than the policy's (see [`Self::in_site`]),
-    /// or, for a grouped policy, whose group-side IP is not in the
-    /// internal network in effect for its window or whose counterpart is out
-    /// of scope, is never counted. An event before the request start, or older
-    /// than the earliest window other than one in the last closed window, is
-    /// dropped. An IP beyond [`MAX_SERIES_PER_POLICY`] is refused.
+    /// filter, closed (see [`Self::is_closed`]) or of another site than the
+    /// policy's (see [`Self::in_site`]), or, for a grouped policy, whose
+    /// group-side IP is not in the internal network in effect for its window
+    /// or whose counterpart is out of scope, is never counted. An event before
+    /// the request start, or older than the earliest window other than one in
+    /// the last closed window, is dropped. An IP beyond
+    /// [`MAX_SERIES_PER_POLICY`] is refused.
     ///
     /// The event is counted in its window when that window is the earliest
     /// one not yet due or the one after it. An event further ahead pauses the
@@ -559,8 +571,9 @@ impl WindowBuilder {
             .is_some_and(|last| last.start_secs == window_start);
         if !in_last_closed && window_start < self.current {
             // Older than the last closed window, or a window that was never
-            // written because it had no events when it became due and a
-            // grouped policy closes no window there.
+            // written because, when it became due, it had no events and a
+            // grouped policy closes no window there, or it lay wholly in
+            // closed periods.
             self.drop_event();
             return Ok(None);
         }
@@ -613,7 +626,10 @@ impl WindowBuilder {
         event: &Event,
         window_start: i64,
     ) -> Option<Value> {
-        if !self.accepts(event) || !self.in_site(index, timestamp, event) {
+        if !self.accepts(event)
+            || self.is_closed(index, event.start_time(), timestamp)
+            || !self.in_site(index, timestamp, event)
+        {
             return None;
         }
         let Some(side) = self.policy.group_by else {
@@ -690,11 +706,12 @@ impl WindowBuilder {
     /// An ungrouped policy writes no due window without events. A grouped
     /// policy follows the IP rows of each window with its marker, and closes a
     /// due window without IP rows from [`Self::marked_from`] on with the
-    /// marker `[0, generation]`.
+    /// marker `[0, generation]`. Neither writes anything for a window that lies
+    /// [`Self::in_closed_periods`], even if it has counted events.
     ///
     /// A grouped policy warns for each due window in which it refused IPs for
-    /// the cap, and for each due window, from the one of the first event any
-    /// stream received on, whose internal network is empty.
+    /// the cap, and for each due window from [`Self::first_event_window`] on
+    /// whose internal network is empty, unless it lies in closed periods.
     pub(super) fn close_due(&mut self, clock: &PassClock) -> Vec<IngestFrame> {
         let mut written = Vec::new();
         loop {
@@ -715,7 +732,7 @@ impl WindowBuilder {
                 self.close_grouped(closing, target, &mut written);
             } else {
                 for (_, window) in closing {
-                    written.extend(self.close(window));
+                    written.extend(self.close_or_discard(window));
                 }
             }
             self.current = target;
@@ -752,14 +769,14 @@ impl WindowBuilder {
             .map_or(target, |marked_from| marked_from.max(self.current));
         for (start, window) in closing {
             while next_empty < start {
-                written.extend(self.close(Window::empty(next_empty)));
+                written.extend(self.close_or_discard(Window::empty(next_empty)));
                 next_empty = next_empty.saturating_add(self.window_size_secs);
             }
-            written.extend(self.close(window));
+            written.extend(self.close_or_discard(window));
             next_empty = next_empty.max(start.saturating_add(self.window_size_secs));
         }
         while next_empty < target {
-            written.extend(self.close(Window::empty(next_empty)));
+            written.extend(self.close_or_discard(Window::empty(next_empty)));
             next_empty = next_empty.saturating_add(self.window_size_secs);
         }
     }
@@ -886,6 +903,35 @@ impl WindowBuilder {
             .is_some_and(|site| site == policy_site)
     }
 
+    /// Returns whether an event that began at `began` and has the time
+    /// `timestamp` (both in nanoseconds), received by stream `index`, is
+    /// closed: from a time in which the stream's sensor did not belong to the
+    /// policy's customer. This holds whether or not the policy has site rows.
+    fn is_closed(&self, index: usize, began: i64, timestamp: i64) -> bool {
+        self.policy
+            .sensors
+            .get(index)
+            .is_some_and(|sensor| self.policy.site_map.is_closed(sensor, began, timestamp))
+    }
+
+    /// Returns whether the window starting at `start_secs` lies wholly in
+    /// closed periods for every sensor of the policy, so that no part of it
+    /// was the customer's.
+    fn in_closed_periods(&self, start_secs: i64) -> bool {
+        let periods = &self.policy.site_map.closed_periods;
+        if periods.is_empty() {
+            return false;
+        }
+        let start = start_secs.saturating_mul(SECOND_TO_NANO);
+        let end = start_secs
+            .saturating_add(self.window_size_secs)
+            .saturating_mul(SECOND_TO_NANO);
+        self.policy
+            .sensors
+            .iter()
+            .all(|sensor| covers(periods, sensor, start, end))
+    }
+
     fn drop_event(&mut self) {
         self.dropped = self.dropped.saturating_add(1);
     }
@@ -893,8 +939,8 @@ impl WindowBuilder {
     /// Warns once about each window before `due`, which is due whether or not
     /// it can close yet (a grouped policy without a checkpoint closes none
     /// before its first event): those that refused IPs for the cap, and, for a
-    /// grouped policy from the window of the first event any stream received
-    /// on, those whose internal network is empty.
+    /// grouped policy from [`Self::first_event_window`] on, those whose internal
+    /// network is empty and that do not lie [`Self::in_closed_periods`].
     fn warn_due(&mut self, due: i64) {
         let later = self.refused.split_off(&due);
         for (window_start, refused) in std::mem::replace(&mut self.refused, later) {
@@ -926,6 +972,10 @@ impl WindowBuilder {
             let end = due.min(next_boundary);
             if is_empty(network) {
                 while start < end {
+                    if self.in_closed_periods(start) {
+                        start = start.saturating_add(self.window_size_secs);
+                        continue;
+                    }
                     warn!(
                         policy_id = %self.policy_id,
                         window_start = start,
@@ -937,6 +987,16 @@ impl WindowBuilder {
             }
             start = end;
         }
+    }
+
+    /// Closes `window`, which is due, and returns its frames for writing, or
+    /// discards it if it lies [`Self::in_closed_periods`]: a marker there would
+    /// claim a complete window in which nothing happened.
+    fn close_or_discard(&mut self, window: Window) -> Vec<IngestFrame> {
+        if self.in_closed_periods(window.start_secs) {
+            return Vec::new();
+        }
+        self.close(window)
     }
 
     /// Makes `window` the last closed one and returns its frames for
@@ -1045,6 +1105,23 @@ fn in_network(network: &HostNetworkGroup, ip: IpAddr) -> bool {
         })
 }
 
+/// Returns whether the closed periods of `sensor` in `periods`, which are
+/// sorted by sensor and start and do not overlap for one sensor, together
+/// cover the time from `start` up to but excluding `end`, in nanoseconds.
+fn covers(periods: &[SensorClosedPeriod], sensor: &str, start: i64, end: i64) -> bool {
+    // The last period that starts by `start` is the only one that can hold it.
+    let later =
+        periods.partition_point(|period| (period.sensor.as_str(), period.start) <= (sensor, start));
+    let mut covered = start;
+    for period in periods.iter().skip(later.saturating_sub(1)) {
+        if covered >= end || period.sensor != sensor || period.start > covered {
+            break;
+        }
+        covered = covered.max(period.end);
+    }
+    covered >= end
+}
+
 /// Returns whether `network` has no host, network or range.
 fn is_empty(network: &HostNetworkGroup) -> bool {
     network.hosts.is_empty() && network.networks.is_empty() && network.ip_ranges.is_empty()
@@ -1141,6 +1218,7 @@ fn start_time(policy: &TimeSeriesGenerationPolicy, time_secs: i64) -> Result<i64
     clippy::float_cmp
 )]
 mod tests {
+    mod closed;
     mod sites;
 
     use std::time::Duration;
@@ -2144,7 +2222,7 @@ mod tests {
             timestamp: i64,
             event: &Event,
         ) -> Result<Vec<IngestFrame>> {
-            self.receive(stream, timestamp, Instant::now());
+            self.receive(stream, event.start_time(), timestamp, Instant::now());
             let mut written = self.close_due(&event_time_only());
             written.extend(self.add(stream, timestamp, event)?);
             Ok(written)
@@ -2415,13 +2493,13 @@ mod tests {
         let at = |after_secs| clock_at(origin, Duration::from_secs(after_secs), end + 900);
 
         // An event before the replay end does not start the idle time.
-        builder.receive(0, event, origin + Duration::from_secs(100));
+        builder.receive(0, event, event, origin + Duration::from_secs(100));
         builder
             .add(0, event, &Event::Conn(create_test_conn()))
             .unwrap();
         assert!(builder.replay_end(0, origin));
         // An event after the replay end restarts it.
-        builder.receive(0, event, origin + Duration::from_secs(20));
+        builder.receive(0, event, event, origin + Duration::from_secs(20));
         builder
             .add(0, event, &Event::Conn(create_test_conn()))
             .unwrap();
@@ -3627,11 +3705,12 @@ mod tests {
         clock: &PassClock,
     ) -> Vec<(String, i64, Vec<f64>)> {
         let timestamp = nanos(datetime_from_utc(datetime));
-        builder.receive(stream, timestamp, clock.now);
+        let event = conn_between(orig, EXTERNAL);
+        builder.receive(stream, event.start_time(), timestamp, clock.now);
         let mut written = builder.close_due(clock);
         written.extend(
             builder
-                .add(stream, timestamp, &conn_between(orig, EXTERNAL))
+                .add(stream, timestamp, &event)
                 .expect("add should succeed"),
         );
         rows(&flatten(written))
@@ -3919,7 +3998,7 @@ mod tests {
 
         let late = |builder: &mut WindowBuilder, datetime: &str| {
             let timestamp = nanos(datetime_from_utc(datetime));
-            builder.receive(0, timestamp, at(60).now);
+            builder.receive(0, timestamp, timestamp, at(60).now);
             let mut frames = builder.close_due(&at(60));
             frames.extend(
                 builder

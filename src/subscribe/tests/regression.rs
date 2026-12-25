@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use giganto_client::ingest::network::CaptureOrigin;
-use review_protocol::types::{PolicySiteRow, SensorSiteRow, SensorSites};
+use review_protocol::types::{PolicySiteRow, SensorClosedPeriod, SensorSiteRow, SensorSites};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -135,7 +135,42 @@ fn in_one_site(mut policy: TimeSeriesGenerationPolicy) -> TimeSeriesGenerationPo
             }],
         }],
         policies: Vec::new(),
+        closed_periods: Vec::new(),
     };
+    policy
+}
+
+/// `policy` with closed periods that touch no event of `input` nor the two
+/// events that [`run`] adds, and one for all time of a sensor that is not the
+/// policy's.
+fn with_periods_beside(
+    mut policy: TimeSeriesGenerationPolicy,
+    input: &Input,
+) -> TimeSeriesGenerationPolicy {
+    let mut times: Vec<i64> = input.events.iter().map(|event| event.timestamp).collect();
+    times.sort_unstable();
+    let (Some(first), Some(last)) = (times.first(), times.last()) else {
+        panic!("an input has events");
+    };
+    let mut ranges = vec![(i64::MIN, *first)];
+    // An event of the fixtures begins and ends at its timestamp.
+    ranges.extend(
+        times
+            .windows(2)
+            .map(|pair| (pair[0] + 1, pair[1]))
+            .filter(|(start, end)| start < end),
+    );
+    ranges.push((last + DAY_NANOS, last + 2 * DAY_NANOS));
+    ranges.push((last + 5 * DAY_NANOS, i64::MAX));
+    policy.site_map.closed_periods = [("other", i64::MIN, i64::MAX)]
+        .into_iter()
+        .chain(ranges.into_iter().map(|(start, end)| (SENSOR, start, end)))
+        .map(|(sensor, start, end)| SensorClosedPeriod {
+            sensor: sensor.to_string(),
+            start,
+            end,
+        })
+        .collect();
     policy
 }
 
@@ -386,6 +421,19 @@ async fn one_site_stores_the_same_as_no_site() {
         let input = read_input(name);
         let without = run(&input, policy(&input)).await;
         let with = run(&input, in_one_site(policy(&input))).await;
+        assert!(!without.is_empty(), "{name}");
+        assert_eq!(with, without, "{name}");
+    }
+}
+
+/// Closed periods that touch no event change nothing of what a policy stores.
+#[serial_test::serial]
+#[tokio::test]
+async fn closed_periods_beside_the_events_store_the_same_as_none() {
+    for name in INPUTS {
+        let input = read_input(name);
+        let without = run(&input, policy(&input)).await;
+        let with = run(&input, with_periods_beside(policy(&input), &input)).await;
         assert!(!without.is_empty(), "{name}");
         assert_eq!(with, without, "{name}");
     }

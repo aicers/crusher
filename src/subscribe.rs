@@ -390,6 +390,33 @@ impl Event {
         }
     }
 
+    /// Returns when the session of the event began, in nanoseconds since the
+    /// Unix epoch.
+    fn start_time(&self) -> i64 {
+        match self {
+            Self::Bootp(evt) => evt.start_time,
+            Self::Conn(evt) => evt.start_time,
+            Self::DceRpc(evt) => evt.start_time,
+            Self::Dhcp(evt) => evt.start_time,
+            Self::Dns(evt) => evt.start_time,
+            Self::Ftp(evt) => evt.start_time,
+            Self::Http(evt) => evt.start_time,
+            Self::Icmp(evt) => evt.start_time,
+            Self::Kerberos(evt) => evt.start_time,
+            Self::Ldap(evt) => evt.start_time,
+            Self::MalformedDns(evt) => evt.start_time,
+            Self::Mqtt(evt) => evt.start_time,
+            Self::Nfs(evt) => evt.start_time,
+            Self::Ntlm(evt) => evt.start_time,
+            Self::Radius(evt) => evt.start_time,
+            Self::Rdp(evt) => evt.start_time,
+            Self::Smb(evt) => evt.start_time,
+            Self::Smtp(evt) => evt.start_time,
+            Self::Ssh(evt) => evt.start_time,
+            Self::Tls(evt) => evt.start_time,
+        }
+    }
+
     /// Returns the point where the traffic of the event was captured.
     fn origin(&self) -> &CaptureOrigin {
         match self {
@@ -1520,10 +1547,13 @@ fn take_frame(
         }
         TimeSeriesGeneratorData::Event { record, timestamp } => {
             // Every received event moves the watermark, whether or not it is
-            // then counted.
-            windows.receive(index, timestamp, Instant::now());
+            // then counted. One that cannot be read tells no start time and is
+            // taken to have begun at its own time.
+            let event = Event::try_new(record_type, &record);
+            let start_time = event.as_ref().map_or(timestamp, Event::start_time);
+            windows.receive(index, start_time, timestamp, Instant::now());
             let mut written = windows.close_due(&close_timer.pass_clock());
-            let Ok(event) = Event::try_new(record_type, &record) else {
+            let Ok(event) = event else {
                 warn!(
                     "Failed to deserialize raw_event for raw event kind: {:?}",
                     policy.raw_event_kind

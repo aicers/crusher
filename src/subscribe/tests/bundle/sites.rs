@@ -1,7 +1,9 @@
-//! The sensor of each stream and the site of its events, through the real
-//! Publish control loop.
+//! The sensor of each stream, the site of its events and the times in which it
+//! belonged to another customer, through the real Publish control loop.
 
-use review_protocol::types::{PolicySiteRow, SensorSiteRow, SensorSites, SiteMap};
+use review_protocol::types::{
+    PolicySiteRow, SensorClosedPeriod, SensorSiteRow, SensorSites, SiteMap,
+};
 
 use super::*;
 
@@ -35,6 +37,7 @@ fn map(sensors: &[(&str, &[(i64, &str)])]) -> SiteMap {
             })
             .collect(),
         policies: Vec::new(),
+        closed_periods: Vec::new(),
     }
 }
 
@@ -288,4 +291,158 @@ async fn changed_sites_apply_while_running_and_to_the_next_request() {
         ]
     );
     bundle.finish().await;
+}
+
+fn closed(sensor: &str, start: i64, end: i64) -> SensorClosedPeriod {
+    SensorClosedPeriod {
+        sensor: sensor.to_string(),
+        start,
+        end,
+    }
+}
+
+/// Sends an event of [`HOST_IP`] that began at `began` on `stream`.
+async fn send_session(stream: &mut GigantoStream, began: i64, timestamp: i64) {
+    let conn = Conn {
+        orig_addr: HOST_IP.parse().unwrap(),
+        resp_addr: EXTERNAL.parse().unwrap(),
+        start_time: began,
+        ..gen_conn()
+    };
+    stream.send_conn(timestamp, &conn).await;
+}
+
+/// A change of only the closed periods, for a policy without site rows, sends
+/// no new stream request, keeps the run and applies to the events judged after
+/// it. The windows it closes are not written, and the next request resumes from
+/// the kept checkpoint with the latest list.
+#[serial]
+#[tokio::test]
+async fn changed_closed_periods_apply_while_running_and_to_the_next_request() {
+    let mut policy = by_source(new_policy(POLICY_ID), &[HOST_IP]);
+    policy.sensors = vec!["s1".to_string()];
+    let mut bundle = Bundle::start(
+        policy.clone(),
+        Some(BASE_WINDOW_START_NANOS),
+        event_time_only(),
+    )
+    .await;
+    let (connection, _) = bundle.requests(1).await;
+    let mut stream = GigantoStream::open(&connection, 0).await;
+    let token = bundle.handle.get_policy_token(POLICY_ID).await.unwrap();
+    send_session(&mut stream, in_window(0, 5), in_window(0, 5)).await;
+    // Closing window 0 shows the runner took every event so far.
+    send_session(&mut stream, past_grace(0), past_grace(0)).await;
+    let written = next_windows(&bundle, 2).await;
+    let generation = generation_of(&written);
+
+    // Away from within window 1 until within window 4.
+    let (left, back) = (in_window(1, 40_000), in_window(4, 40_000));
+    let mut changed = policy;
+    changed.site_map.closed_periods = vec![closed("s1", left, back)];
+    // The second list is the same as the first.
+    for _ in 0..2 {
+        bundle
+            .review
+            .time_series_generation_policy_list(std::slice::from_ref(&changed))
+            .await
+            .unwrap();
+    }
+    assert!(!token.is_cancelled(), "the policy keeps running");
+
+    let events = [
+        (left - 2, left - 1),
+        // Open when the sensor moved away.
+        (left - 2, left),
+        (in_window(2, 5), in_window(2, 5)),
+        (in_window(3, 5), in_window(3, 5)),
+        // Open when it came back.
+        (back - 1, back + 1),
+        (back, back + 1),
+        (past_grace(4), past_grace(4)),
+    ];
+    for (began, timestamp) in events {
+        send_session(&mut stream, began, timestamp).await;
+    }
+    let written = next_windows(&bundle, 4).await;
+    assert_eq!(
+        summary(&written),
+        [
+            // The event that closed window 0 and the one before the move.
+            ("1/10.0.0.1", window_start_secs(1), 2.0),
+            ("1", window_start_secs(1), 1.0),
+            ("1/10.0.0.1", window_start_secs(4), 1.0),
+            ("1", window_start_secs(4), 1.0),
+        ]
+    );
+    assert_eq!(generation_of(&written), generation, "the same run");
+    assert!(
+        bundle.requests.try_recv().is_err(),
+        "no new stream request is sent"
+    );
+
+    connection.close(0u32.into(), b"simulate Giganto connection loss");
+    let (reconnected, requests) = timeout(RECONNECT_TEST_TIMEOUT, bundle.requests(1))
+        .await
+        .expect("the policy is requested again after the connection loss");
+    let [(_, _, request)] = requests.as_slice() else {
+        panic!("one request");
+    };
+    assert_eq!(
+        request.start, BASE_WINDOW_START_NANOS,
+        "the checkpoint is kept"
+    );
+    let mut stream = GigantoStream::open(&reconnected, 0).await;
+    for (began, timestamp) in events {
+        send_session(&mut stream, began, timestamp).await;
+    }
+    let written = next_windows(&bundle, 5).await;
+    assert_eq!(
+        summary(&written),
+        [
+            ("1", window_start_secs(0), 0.0),
+            ("1/10.0.0.1", window_start_secs(1), 1.0),
+            ("1", window_start_secs(1), 1.0),
+            ("1/10.0.0.1", window_start_secs(4), 1.0),
+            ("1", window_start_secs(4), 1.0),
+        ]
+    );
+    bundle.finish().await;
+}
+
+/// A record that cannot be read tells no start time. It is taken to have begun
+/// at its own time, so in a closed period it does not start the markers of a new
+/// policy, and outside of one it does, as before.
+#[serial]
+#[tokio::test]
+async fn unreadable_record_in_a_closed_period_is_not_the_first_event() {
+    for (periods, first) in [
+        (vec![closed("s1", i64::MIN, in_window(1, 0))], 2),
+        (Vec::new(), 0),
+    ] {
+        let mut policy = by_source(new_policy(POLICY_ID), &[HOST_IP]);
+        policy.sensors = vec!["s1".to_string()];
+        policy.site_map.closed_periods = periods;
+        let bundle = Bundle::start(policy, None, event_time_only()).await;
+        let mut streams = bundle.open_streams(1).await;
+        let [stream] = streams.as_mut_slice() else {
+            panic!("one stream opens");
+        };
+        send_bytes(&mut stream.0, &in_window(0, 5).to_le_bytes())
+            .await
+            .unwrap();
+        send_raw(&mut stream.0, b"unreadable").await.unwrap();
+        send_session(stream, in_window(2, 5), in_window(2, 5)).await;
+        send_session(stream, past_grace(2), past_grace(2)).await;
+        let marker = bundle.next_window().await;
+        if first == 0 {
+            assert_eq!(summary(&[marker]), [("1", window_start_secs(0), 0.0)]);
+        } else {
+            assert_eq!(
+                summary(&[marker]),
+                [("1/10.0.0.1", window_start_secs(first), 1.0)]
+            );
+        }
+        bundle.finish().await;
+    }
 }
