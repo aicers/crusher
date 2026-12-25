@@ -4,6 +4,23 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0](https://github.com/aicers/crusher/compare/0.14.0...0.15.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] require Giganto 0.42.0 and its new network record format ([#472](https://github.com/aicers/crusher/pull/472))
+
+### Fixed
+
+- retry when Giganto disappears without closing the connection during the version handshake ([#477](https://github.com/aicers/crusher/pull/477))
+- retry when Giganto closes the connection during the version handshake ([#475](https://github.com/aicers/crusher/pull/475))
+- support larger Giganto QUIC handshakes ([#467](https://github.com/aicers/crusher/pull/467))
+
+### Other
+
+- *(deps)* update Cargo.lock ([#481](https://github.com/aicers/crusher/pull/481))
+- update shared instruction blocks to 0.7.4 ([#471](https://github.com/aicers/crusher/pull/471))
+
 ## [0.14.0](https://github.com/aicers/crusher/compare/0.13.0...0.14.0) - 2026-12-11
 
 ### Added
