@@ -972,14 +972,16 @@ impl WindowBuilder {
             let end = due.min(next_boundary);
             if is_empty(network) {
                 while start < end {
-                    if !self.in_closed_periods(start) {
-                        warn!(
-                            policy_id = %self.policy_id,
-                            window_start = start,
-                            "Policy {} has no internal network; its window counts no events",
-                            self.policy_id
-                        );
+                    if self.in_closed_periods(start) {
+                        start = start.saturating_add(self.window_size_secs);
+                        continue;
                     }
+                    warn!(
+                        policy_id = %self.policy_id,
+                        window_start = start,
+                        "Policy {} has no internal network; its window counts no events",
+                        self.policy_id
+                    );
                     start = start.saturating_add(self.window_size_secs);
                 }
             }
