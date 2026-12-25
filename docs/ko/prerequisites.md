@@ -2,7 +2,8 @@
 
 ## 호환 서버
 
-- REview 0.93.0 이상
+- 프로토콜 0.72.0을 받는 첫 REview 또는 그 이후 버전. Crusher보다 먼저
+  설치합니다. 그 전의 REview는 연결을 거절합니다.
 - Giganto 0.42.0 이상
 
 Manager와 Giganto 모두 TLS 1.3에서 X25519MLKEM768을 지원해야 합니다.
