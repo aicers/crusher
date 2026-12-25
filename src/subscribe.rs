@@ -1613,8 +1613,9 @@ fn warn_if_stalled(windows: &WindowBuilder, id: u32, expected: usize) {
 /// of all its streams, closes them as its streams pass them, and writes them.
 /// It reacts to per-policy deletion (`policy_token`), to the Publish
 /// connection being replaced (`connection_token`) and to global cancellation,
-/// and follows changes of the policy's internal network from the next window
-/// boundary on and changes of its site assignments from the next event on.
+/// and follows changes of the policy's internal network and customer networks,
+/// as a pair, from the next window boundary on and changes of its site
+/// assignments from the next event on.
 ///
 /// Shutdown, deletion and a replaced connection stop every stream and drop the
 /// windows not yet closed without writing them: they are not complete, and the
@@ -1711,8 +1712,8 @@ async fn run_policy(
                 // Before the frames, so that streams that keep delivering
                 // frames cannot postpone the warning about the others.
                 _ = stall.tick() => warn_if_stalled(&windows, id, expected),
-                // Before the frames, so that a changed network takes effect
-                // from the boundary its arrival sets.
+                // Before the frames, so that changed networks take effect
+                // from the boundary their arrival sets.
                 changed = networks.changed(), if networks_open => {
                     if changed.is_err() {
                         // The policy was removed; its token stops the runner.
@@ -1720,7 +1721,7 @@ async fn run_policy(
                         continue;
                     }
                     let changed = networks.borrow_and_update().clone();
-                    info!(policy_id = id, "Policy {id} received a changed internal network");
+                    info!(policy_id = id, "Policy {id} received changed networks");
                     windows.change_networks(changed);
                 }
                 // Before the frames, so that changed sites apply to every

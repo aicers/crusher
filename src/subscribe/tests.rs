@@ -32,7 +32,7 @@ use rcgen::{
 };
 use review_protocol::request::Handler;
 use review_protocol::types::{
-    ConnField, CounterpartScope, GroupByUnit, HostNetworkGroup, Measure,
+    ConnField, CounterpartScope, GroupByUnit, HostNetworkGroup, Measure, PolicyNetwork,
     RawEventKind as PolicyRawEventKind, SiteMap, TimeSeriesGenerationPolicy,
 };
 use rustls::{pki_types::CertificateDer, server::WebPkiClientVerifier};
@@ -1020,6 +1020,7 @@ fn new_policy(id: u32) -> TimeSeriesGenerationPolicy {
         internal_networks: HostNetworkGroup::default(),
         site_rows: Vec::new(),
         site_map: SiteMap::default(),
+        owned_networks: Vec::new(),
     }
 }
 
@@ -3841,6 +3842,15 @@ struct GroupedRun {
 
 impl GroupedRun {
     async fn start(path: Option<&Path>, frames: Vec<GeneratorFrame>) -> Self {
+        Self::start_policies(&[grouped_policy()], path, frames).await
+    }
+
+    /// Runs `policies` instead, each over all of `frames`.
+    async fn start_policies(
+        policies: &[TimeSeriesGenerationPolicy],
+        path: Option<&Path>,
+        frames: Vec<GeneratorFrame>,
+    ) -> Self {
         const NEVER: Duration = Duration::from_secs(3600);
         INGEST_CHANNEL.write().await.clear();
         let servers = FrameServers::start(frames);
@@ -3848,7 +3858,7 @@ impl GroupedRun {
         let (mut review, actor_task, path, dir, policy_handle) =
             setup_request_client(path, &coordinator).await;
         review
-            .time_series_generation_policy_list(&[grouped_policy()])
+            .time_series_generation_policy_list(policies)
             .await
             .unwrap();
         let client_handle = spawn_subscribe_client_with_timer(
@@ -3943,6 +3953,127 @@ async fn grouped_corrections_after_the_marker_arrive_in_one_frame() {
         "a late row in a window without IP rows, with the marker"
     );
     drop(run.stop().await);
+}
+
+/// [`grouped_policy`] grouped by two customer networks, which both contain
+/// [`IP_A`] and of which only `wide` contains [`IP_B`].
+fn network_policy() -> TimeSeriesGenerationPolicy {
+    let mut policy = grouped_policy();
+    policy.group_by_unit = GroupByUnit::OwnedNetwork;
+    policy.owned_networks = vec![
+        PolicyNetwork {
+            name: "wide".to_string(),
+            group: policy.internal_networks.clone(),
+        },
+        PolicyNetwork {
+            name: "본사 1층".to_string(),
+            group: HostNetworkGroup {
+                hosts: vec![IP_A.parse().unwrap()],
+                ..HostNetworkGroup::default()
+            },
+        },
+    ];
+    policy
+}
+
+/// A policy grouped by customer network writes each network's row and then the
+/// marker counting them. After the marker, a record of two networks arrives in
+/// one frame: both rows and one marker while one of them is new, and both rows
+/// alone afterwards.
+#[serial]
+#[tokio::test]
+async fn network_corrections_after_the_marker_arrive_in_one_frame() {
+    const OFFICE: &str = "1/net:%EB%B3%B8%EC%82%AC%201%EC%B8%B5";
+    let w0 = BASE_WINDOW_START_NANOS;
+    let run = GroupedRun::start_policies(
+        &[network_policy()],
+        None,
+        vec![
+            conn_from(BASE_TS_NANOS, IP_B),
+            // Passes w0, which closes.
+            conn_from(BASE_TS_NANOS + DAY_NANOS, EXTERNAL_IP),
+            conn_from(BASE_TS_NANOS + 1, IP_A),
+            conn_from(BASE_TS_NANOS + 2, IP_A),
+        ],
+    )
+    .await;
+    let first = run.servers.next().await;
+    let generation = stored_generation(&run.path);
+    assert_eq!(first, [base_slot_row("1/net:wide", w0, 1.0, generation)]);
+    assert_eq!(
+        run.servers.next().await,
+        [stored_marker(w0, 1.0, generation)]
+    );
+    assert_eq!(
+        run.servers.next().await,
+        [
+            base_slot_row(OFFICE, w0, 1.0, generation),
+            base_slot_row("1/net:wide", w0, 2.0, generation),
+            stored_marker(w0, 2.0, generation),
+        ],
+        "both rows and one marker, as one row is new"
+    );
+    assert_eq!(
+        run.servers.next().await,
+        [
+            base_slot_row(OFFICE, w0, 2.0, generation),
+            base_slot_row("1/net:wide", w0, 3.0, generation),
+        ],
+        "both rows without a marker"
+    );
+    drop(run.stop().await);
+}
+
+/// A policy grouped by IP writes the same rows beside a policy grouped by
+/// customer network over the same records as it does alone.
+#[serial]
+#[tokio::test]
+async fn ip_policy_writes_the_same_beside_a_network_policy() {
+    const NETWORK_POLICY_ID: u32 = 2;
+    /// The rows and markers that end the run of either policy: the markers of
+    /// both windows.
+    const MARKERS: usize = 2;
+    let frames = || {
+        vec![
+            conn_from(BASE_TS_NANOS, IP_A),
+            conn_from(BASE_TS_NANOS + 1, IP_B),
+            conn_from(BASE_TS_NANOS + DAY_NANOS, IP_A),
+            conn_from(BASE_TS_NANOS + 2 * DAY_NANOS, EXTERNAL_IP),
+        ]
+    };
+    let mut by_network = network_policy();
+    by_network.id = NETWORK_POLICY_ID;
+    let mut written = Vec::new();
+    for policies in [vec![grouped_policy()], vec![grouped_policy(), by_network]] {
+        let run = GroupedRun::start_policies(&policies, None, frames()).await;
+        let mut by_policy: HashMap<String, Vec<StoredRow>> = HashMap::new();
+        let mut markers = 0;
+        while markers < MARKERS * policies.len() {
+            for (id, start, mut data) in run.servers.next().await {
+                data.pop().expect("a row ends with its generation");
+                let policy = id.split('/').next().unwrap().to_owned();
+                markers += usize::from(policy == id);
+                by_policy.entry(policy).or_default().push((id, start, data));
+            }
+        }
+        drop(run.stop().await);
+        written.push(by_policy);
+    }
+    let [alone, beside] = written.as_slice() else {
+        panic!("two runs");
+    };
+    let id = DEFAULT_POLICY_ID.to_string();
+    assert_eq!(alone[&id].len(), 5, "three IP rows and two markers");
+    assert_eq!(beside[&id], alone[&id]);
+    let networks: Vec<&str> = beside[&NETWORK_POLICY_ID.to_string()]
+        .iter()
+        .map(|(id, ..)| id.as_str())
+        .collect();
+    let office = "2/net:%EB%B3%B8%EC%82%AC%201%EC%B8%B5";
+    assert_eq!(
+        networks,
+        [office, "2/net:wide", "2", office, "2/net:wide", "2"]
+    );
 }
 
 /// The IP rows of a grouped window are written in ascending series-id byte
@@ -4991,10 +5122,9 @@ mod policy_lifecycle {
         .await;
     }
 
-    /// Only a policy of a network kind, ungrouped over every counterpart or
-    /// grouped by single IP, is requested, once, for its kind and its sensor;
-    /// every other policy in the same list, among them grouped policies by
-    /// `OwnedNetwork`, is skipped and requests nothing.
+    /// Only a policy of a network kind, grouped or ungrouped over every
+    /// counterpart, is requested, once, for its kind and its sensor; every other
+    /// policy in the same list is skipped and requests nothing.
     #[tokio::test]
     async fn only_runnable_policy_is_requested_for_its_kind_and_sensor() {
         run_test(async {
@@ -5003,18 +5133,13 @@ mod policy_lifecycle {
                 setup_request_client(None, &coordinator).await;
             let mut runnable = new_policy(7);
             runnable.raw_event_kind = PolicyRawEventKind::Dns;
-            let mut skipped: Vec<TimeSeriesGenerationPolicy> = (1..=7).map(new_policy).collect();
-            skipped[0].group_by = Some(review_protocol::types::EndpointRole::Source);
-            skipped[0].group_by_unit = GroupByUnit::OwnedNetwork;
-            skipped[1].group_by = Some(review_protocol::types::EndpointRole::Destination);
-            skipped[1].group_by_unit = GroupByUnit::OwnedNetwork;
-            skipped[2].counterpart_scope = CounterpartScope::Internal;
-            skipped[3].counterpart_scope = CounterpartScope::External;
-            skipped[4].sensors.clear();
-            skipped[5].raw_event_kind = PolicyRawEventKind::ProcessCreate;
-            skipped[6].raw_event_kind = PolicyRawEventKind::Dns;
-            skipped[6].measure = Measure::Sum(ConnField::OrigBytes);
-            skipped[6].id = 8;
+            let mut skipped: Vec<TimeSeriesGenerationPolicy> = (1..=5).map(new_policy).collect();
+            skipped[0].counterpart_scope = CounterpartScope::Internal;
+            skipped[1].counterpart_scope = CounterpartScope::External;
+            skipped[2].sensors.clear();
+            skipped[3].raw_event_kind = PolicyRawEventKind::ProcessCreate;
+            skipped[4].raw_event_kind = PolicyRawEventKind::Dns;
+            skipped[4].measure = Measure::Sum(ConnField::OrigBytes);
             let mut list = skipped;
             list.push(runnable);
             review

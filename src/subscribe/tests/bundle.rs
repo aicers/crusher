@@ -14,7 +14,8 @@ use giganto_client::publish::send_time_series_generator_replay_end;
 use quinn::{Connection, Endpoint, SendStream};
 use review_protocol::request::Handler;
 use review_protocol::types::{
-    ConnField, EndpointRole, HostNetworkGroup, Measure, TimeSeriesGenerationPolicy,
+    ConnField, EndpointRole, GroupByUnit, HostNetworkGroup, Measure, PolicyNetwork,
+    TimeSeriesGenerationPolicy,
 };
 use serial_test::serial;
 use tempfile::TempDir;
@@ -946,6 +947,81 @@ async fn internal_network_change_applies_from_the_next_window_without_a_restart(
     bundle
         .assert_no_window("the removed IP gets no window from the boundary")
         .await;
+    assert!(
+        bundle.requests.try_recv().is_err(),
+        "no new stream request is sent"
+    );
+    bundle.finish().await;
+}
+
+/// A policy grouped by customer network runs, and a change of its customer
+/// networks and its internal network keeps its request: both apply together
+/// from the window after the one of the latest event. After all networks are
+/// removed, its windows have only the marker.
+#[serial]
+#[tokio::test]
+async fn changed_customer_networks_apply_from_the_next_window_without_a_restart() {
+    let network = |name: &str, hosts: &[&str]| PolicyNetwork {
+        name: name.to_string(),
+        group: of_hosts(hosts),
+    };
+    let mut policy = by_source(new_policy(POLICY_ID), &["10.0.0.1"]);
+    policy.group_by_unit = GroupByUnit::OwnedNetwork;
+    policy.owned_networks = vec![
+        network("a", &["10.0.0.1", "10.0.0.2"]),
+        network("b", &["10.0.0.1"]),
+    ];
+    let mut bundle = Bundle::start(policy.clone(), None, event_time_only()).await;
+    let mut streams = bundle.open_streams(1).await;
+    let [stream] = streams.as_mut_slice() else {
+        panic!("one stream opens");
+    };
+    let token = bundle.handle.get_policy_token(POLICY_ID).await.unwrap();
+
+    // Both lists change: `b` is renamed, and 10.0.0.2 is internal from then on.
+    let mut both = policy.clone();
+    both.internal_networks = of_hosts(&["10.0.0.1", "10.0.0.2"]);
+    both.owned_networks = vec![
+        network("a", &["10.0.0.1", "10.0.0.2"]),
+        network("c", &["10.0.0.1"]),
+    ];
+    let mut removed = both.clone();
+    removed.owned_networks.clear();
+    // A change is sent once a window has closed, by an event in the next one,
+    // and so applies from the window after that one.
+    let changes = [Some(both), Some(removed), None, None];
+    let expected: [&[(&str, f64)]; 4] = [
+        &[("1/net:a", 1.0), ("1/net:b", 1.0), ("1", 2.0)],
+        &[("1/net:a", 1.0), ("1/net:b", 1.0), ("1", 2.0)],
+        &[("1/net:a", 2.0), ("1/net:c", 1.0), ("1", 2.0)],
+        &[("1", 0.0)],
+    ];
+    let mut written = Vec::new();
+    for ((day, change), expected) in (0..).zip(changes).zip(expected) {
+        for (secs, orig) in [(1000, "10.0.0.1"), (1001, "10.0.0.2")] {
+            stream.conn(in_window(day, secs), orig, EXTERNAL).await;
+        }
+        stream.conn(past_grace(day), EXTERNAL, EXTERNAL).await;
+        let mut window = Vec::new();
+        for _ in expected {
+            window.push(bundle.next_window().await);
+        }
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, total)| (*id, window_start_secs(day), *total))
+            .collect();
+        assert_eq!(summary(&window), expected);
+        written.extend(window);
+        if let Some(change) = change {
+            bundle
+                .review
+                .time_series_generation_policy_list(&[change])
+                .await
+                .unwrap();
+        }
+    }
+    generation_of(&written);
+    assert!(!token.is_cancelled(), "the policy keeps running");
     assert!(
         bundle.requests.try_recv().is_err(),
         "no new stream request is sent"

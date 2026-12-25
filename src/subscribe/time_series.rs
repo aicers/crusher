@@ -1,8 +1,11 @@
-use std::borrow::Cow;
+mod networks;
+
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use networks::{NetworkLookup, SeriesIds};
 use review_protocol::types::{
     CounterpartScope, EndpointRole, GroupByUnit, HostNetworkGroup, Measure, SensorClosedPeriod,
     TimeSeriesGenerationPolicy,
@@ -13,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::Event;
-use crate::policy::SiteAssignments;
+use crate::policy::{PolicyNetworks, SiteAssignments};
 
 pub(super) const SECOND_TO_NANO: i64 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -36,8 +39,9 @@ const CLOSE_SKEW_SECS: i64 = 300;
 /// only less latency.
 pub(super) const CLOSE_GRACE_SECS: i64 = SENSOR_BATCH_SECS + CLOSE_SKEW_SECS;
 
-/// The most values, one per IP, a grouped policy keeps a series for in one
-/// request. A placeholder until a measurement sets it.
+/// The most IPs a policy grouped by IP keeps a series for in one request. A
+/// placeholder until a measurement sets it. A policy grouped by customer network
+/// has no such limit: it has at most one series per network it lists.
 const MAX_SERIES_PER_POLICY: usize = 10_000;
 
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -110,13 +114,13 @@ impl IngestFrame {
         }
     }
 
-    /// Returns a frame of `row` followed by `then`, both of one policy.
-    fn pair(row: TimeSeries, then: TimeSeries) -> Self {
-        Self {
-            policy_id: row.policy_id,
-            rows: vec![row, then],
+    /// Returns a frame of `rows`, all of one policy, or `None` without any.
+    fn of_rows(rows: Vec<TimeSeries>) -> Option<Self> {
+        Some(Self {
+            policy_id: rows.first()?.policy_id,
+            rows,
             run: None,
-        }
+        })
     }
 }
 
@@ -209,12 +213,12 @@ impl StreamState {
 struct HeldEvent {
     timestamp: i64,
     window_start: i64,
-    key: String,
+    series: SeriesIds,
     value: f64,
 }
 
 /// A window that has counted at least one event, or a grouped policy's closed
-/// window without any: the values of each of its value keys.
+/// window without any: the values of each of its series, by series id.
 #[derive(Debug)]
 struct Window {
     start_secs: i64,
@@ -240,11 +244,13 @@ impl Window {
 }
 
 /// What an event is counted for: the policy's single series, or, for a
-/// grouped policy, the series of the IP at its group side.
-#[derive(Clone, Copy, Debug)]
+/// grouped policy, the series of the IP at its group side or those of every
+/// customer network that contains this IP, of which there is at least one.
+#[derive(Clone, Debug)]
 enum Value {
     Policy,
     Ip(IpAddr),
+    Networks(SeriesIds),
 }
 
 /// Builds one policy's windows from the events of all of its generator
@@ -266,15 +272,20 @@ enum Value {
 /// id. A window exists only once an event is counted in it, so a window
 /// without events is never written.
 ///
-/// A grouped policy counts an event in the series of the IP at its group side,
-/// keyed `P/IP`, if that IP is in the internal network in effect for the
-/// event's window and the other endpoint is in the policy's counterpart scope.
-/// Every value shares the policy's windows, which close for all values at
-/// once. Each IP row ends with the run's write generation, and after the IP
-/// rows of a window comes its marker under `P`: the number of IP rows and the
-/// generation. A grouped policy closes every window from the request's
+/// A grouped policy counts an event if the IP at its group side is in the
+/// internal network in effect for the event's window and the other endpoint is
+/// in the policy's counterpart scope. Grouped by IP, it counts the event in the
+/// series of that IP, keyed `P/IP`. Grouped by customer network, it counts the
+/// event once in the series of every customer network in effect for the window
+/// that contains the IP, keyed `P/net:<encoded name>`, and not at all if none
+/// does. The rows of these series are the group rows of a window.
+///
+/// Every series shares the policy's windows, which close for all of them at
+/// once. Each group row ends with the run's write generation, and after the
+/// group rows of a window comes its marker under `P`: the number of group rows
+/// and the generation. A grouped policy closes every window from the request's
 /// checkpoint on, or without one from the window of the first event received
-/// that is not closed, even one without IP rows, which gets the marker
+/// that is not closed, even one without group rows, which gets the marker
 /// `[0, generation]`. Such a window closes by the same rule as any other: once
 /// every stream has passed it, by event time or by the idle rule after its
 /// replay end.
@@ -284,6 +295,8 @@ enum Value {
 pub(super) struct WindowBuilder {
     policy: TimeSeriesGenerationPolicy,
     policy_id: String,
+    /// The policy's own id as the series an ungrouped policy counts in.
+    policy_series: SeriesIds,
     slot_size_secs: i64,
     window_size_secs: i64,
     slots: usize,
@@ -300,12 +313,12 @@ pub(super) struct WindowBuilder {
     last_closed: Option<Window>,
     /// Events dropped since the previous close.
     dropped: u64,
-    /// The internal network in effect before the first of
-    /// [`Self::network_changes`].
-    networks: HostNetworkGroup,
-    /// The internal network in effect from each boundary (a window start, in
-    /// seconds) on, by boundary.
-    network_changes: Vec<(i64, HostNetworkGroup)>,
+    /// The internal network and the customer networks in effect before the
+    /// first of [`Self::network_changes`].
+    networks: NetworkLookup,
+    /// The internal network and the customer networks in effect from each
+    /// boundary (a window start, in seconds) on, by boundary.
+    network_changes: Vec<(i64, NetworkLookup)>,
     /// The start of the window of the first event any stream received that
     /// was not closed.
     first_event_window: Option<i64>,
@@ -314,7 +327,7 @@ pub(super) struct WindowBuilder {
     /// until then a window can be due without closing (without a checkpoint)
     /// or close without being warned about (with one).
     warned: i64,
-    /// The IPs a grouped policy keeps a series for in this request.
+    /// The IPs a policy grouped by IP keeps a series for in this request.
     accepted: HashSet<IpAddr>,
     /// The most IPs [`Self::accepted`] takes.
     max_series: usize,
@@ -324,12 +337,12 @@ pub(super) struct WindowBuilder {
     /// `None` for an ungrouped policy.
     generation: Option<u64>,
     /// For a grouped policy, the start of the first window that is closed
-    /// even without IP rows: the checkpoint's window for a resumed request,
+    /// even without group rows: the checkpoint's window for a resumed request,
     /// else [`Self::first_event_window`]. `None` until known.
     marked_from: Option<i64>,
-    /// The IP rows of the last closed window corrected or added after its
+    /// The group rows of the last closed window corrected or added after its
     /// marker since the previous close, by series id.
-    corrected: HashSet<String>,
+    corrected: HashSet<Arc<str>>,
 }
 
 impl WindowBuilder {
@@ -347,7 +360,6 @@ impl WindowBuilder {
     /// - The series length overflows `usize`.
     /// - `streams` is zero.
     /// - The window of the request start overflows.
-    /// - The policy groups by a unit other than a single IP.
     /// - The policy is grouped and `run` has no generation.
     pub(super) fn try_new(
         policy: &TimeSeriesGenerationPolicy,
@@ -372,19 +384,19 @@ impl WindowBuilder {
         if streams == 0 {
             bail!("a policy needs at least one stream");
         }
-        if policy.group_by.is_some() && policy.group_by_unit != GroupByUnit::Ip {
-            bail!("grouping by {:?} is not supported", policy.group_by_unit);
-        }
         let generation = match (policy.group_by, run.generation) {
             (None, _) => None,
             (Some(_), Some(generation)) => Some(generation),
             (Some(_), None) => bail!("a grouped policy's run needs a write generation"),
         };
         let current = start_time(policy, request_start.div_euclid(SECOND_TO_NANO))?;
+        let policy_id = policy.id.to_string();
+        let networks = NetworkLookup::new(&policy_id, PolicyNetworks::of(policy));
 
         Ok(Self {
             policy: policy.clone(),
-            policy_id: policy.id.to_string(),
+            policy_series: Arc::from([Arc::from(policy_id.as_str())]),
+            policy_id,
             slot_size_secs: i64::try_from(slot_size_secs)?,
             window_size_secs: i64::try_from(window_size_secs)?,
             slots: usize::try_from(window_size_secs / slot_size_secs)?,
@@ -396,7 +408,7 @@ impl WindowBuilder {
             open: BTreeMap::new(),
             last_closed: None,
             dropped: 0,
-            networks: policy.internal_networks.clone(),
+            networks,
             network_changes: Vec::new(),
             first_event_window: None,
             warned: current,
@@ -409,19 +421,20 @@ impl WindowBuilder {
         })
     }
 
-    /// Makes `networks` the policy's internal network from the window after
-    /// the one of the latest event any stream has received, or for every
-    /// window if no stream has received one. Windows before that boundary keep
-    /// the network they had. A network equal to the latest one changes
-    /// nothing.
-    pub(super) fn change_networks(&mut self, networks: HostNetworkGroup) {
-        let latest_network = self
+    /// Makes `networks` the policy's internal network and customer networks,
+    /// both at once, from the window after the one of the latest event any
+    /// stream has received, or for every window if no stream has received one.
+    /// Windows before that boundary keep the networks they had. Networks equal
+    /// to the latest ones change nothing.
+    pub(super) fn change_networks(&mut self, networks: PolicyNetworks) {
+        let latest_networks = self
             .network_changes
             .last()
-            .map_or(&self.networks, |(_, network)| network);
-        if *latest_network == networks {
+            .map_or(&self.networks, |(_, networks)| networks);
+        if *latest_networks.lists() == networks {
             return;
         }
+        let networks = NetworkLookup::new(&self.policy_id, networks);
         let Some(latest) = self.streams.iter().filter_map(|s| s.watermark).max() else {
             self.networks = networks;
             self.network_changes.clear();
@@ -433,7 +446,7 @@ impl WindowBuilder {
             });
         match self.network_changes.last_mut() {
             // Watermarks only grow, so a boundary is never before the latest.
-            Some((last, network)) if *last >= boundary => *network = networks,
+            Some((last, changed)) if *last >= boundary => *changed = networks,
             _ => self.network_changes.push((boundary, networks)),
         }
     }
@@ -526,17 +539,18 @@ impl WindowBuilder {
 
     /// Counts an event that stream `index` received at `timestamp`
     /// (nanoseconds), and returns the frame to write, if the event was counted
-    /// in the last closed window: the corrected row, or for a grouped policy's
-    /// IP without a row there, its new row followed by the window's marker.
+    /// in the last closed window: the corrected rows, for a grouped policy
+    /// followed by the window's marker if one of them is new there.
     ///
     /// The checks run in order. An event rejected by the policy's address
     /// filter, closed (see [`Self::is_closed`]) or of another site than the
     /// policy's (see [`Self::in_site`]), or, for a grouped policy, whose
-    /// group-side IP is not in the internal network in effect for its window
-    /// or whose counterpart is out of scope, is never counted. An event before
-    /// the request start, or older than the earliest window other than one in
-    /// the last closed window, is dropped. An IP beyond
-    /// [`MAX_SERIES_PER_POLICY`] is refused.
+    /// group-side IP is not in the internal network in effect for its window,
+    /// or for a policy grouped by customer network in none of them, or whose
+    /// counterpart is out of scope, is never counted. An event before the
+    /// request start, or older than the earliest window other than one in the
+    /// last closed window, is dropped. An IP beyond [`MAX_SERIES_PER_POLICY`]
+    /// is refused, except by a policy grouped by customer network.
     ///
     /// The event is counted in its window when that window is the earliest
     /// one not yet due or the one after it. An event further ahead pauses the
@@ -577,19 +591,20 @@ impl WindowBuilder {
             self.drop_event();
             return Ok(None);
         }
-        if !self.admit(value, window_start) {
+        if !self.admit(&value, window_start) {
             return Ok(None);
         }
         let measured = event_value(self.policy.measure, event)?;
-        let key = value_key(&self.policy_id, value);
+        let series = self.series_of(value);
         let slot_size_secs = self.slot_size_secs;
         let slots = self.slots;
 
         if let Some(last) = self.last_closed.as_mut().filter(|_| in_last_closed) {
-            let added = !last.values.contains_key(key.as_ref());
-            count_in(last, &key, slots, slot_size_secs, time_secs, measured)?;
-            let key = key.into_owned();
-            return Ok(self.correction(&key, added));
+            let added = series
+                .iter()
+                .any(|id| !last.values.contains_key(id.as_ref()));
+            count_in(last, &series, slots, slot_size_secs, time_secs, measured)?;
+            return Ok(self.correction(&series, added));
         }
         if self.counts_now(window_start, timestamp) {
             count_open(
@@ -597,7 +612,7 @@ impl WindowBuilder {
                 slots,
                 slot_size_secs,
                 window_start,
-                &key,
+                &series,
                 time_secs,
                 measured,
             )?;
@@ -606,7 +621,7 @@ impl WindowBuilder {
         let held = HeldEvent {
             timestamp,
             window_start,
-            key: key.into_owned(),
+            series,
             value: measured,
         };
         let Some(stream) = self.streams.get_mut(index) else {
@@ -639,48 +654,66 @@ impl WindowBuilder {
             EndpointRole::Source => (event.orig_addr(), event.resp_addr()),
             EndpointRole::Destination => (event.resp_addr(), event.orig_addr()),
         };
-        let network = self.network_at(window_start);
-        if !in_network(network, ip) {
+        let networks = self.networks_at(window_start);
+        if !networks.is_internal(ip) {
             return None;
         }
         let in_scope = match self.policy.counterpart_scope {
             CounterpartScope::Any => true,
-            CounterpartScope::Internal => in_network(network, counterpart),
-            CounterpartScope::External => !in_network(network, counterpart),
+            CounterpartScope::Internal => networks.is_internal(counterpart),
+            CounterpartScope::External => !networks.is_internal(counterpart),
         };
-        in_scope.then_some(Value::Ip(ip))
+        if !in_scope {
+            return None;
+        }
+        match self.policy.group_by_unit {
+            GroupByUnit::Ip => Some(Value::Ip(ip)),
+            GroupByUnit::OwnedNetwork => networks.network_series(ip).map(Value::Networks),
+        }
     }
 
-    /// Returns the internal network in effect for the window starting at
+    /// Returns the ids of the series `value` adds to: the policy's own id for
+    /// an ungrouped policy, `P/IP` for an IP, with the IP in its `Display`
+    /// form, and `P/net:<encoded name>` for each customer network.
+    fn series_of(&self, value: Value) -> SeriesIds {
+        match value {
+            Value::Policy => Arc::clone(&self.policy_series),
+            Value::Ip(ip) => Arc::from([Arc::from(format!("{}/{ip}", self.policy_id))]),
+            Value::Networks(series) => series,
+        }
+    }
+
+    /// Returns the networks in effect for the window starting at
     /// `window_start`.
-    fn network_at(&self, window_start: i64) -> &HostNetworkGroup {
-        let (_, network) = self.network_segment(window_start);
-        network
+    fn networks_at(&self, window_start: i64) -> &NetworkLookup {
+        let (_, networks) = self.network_segment(window_start);
+        networks
     }
 
-    /// Returns the internal network in effect for the window starting at
-    /// `window_start` and the boundary of the next one, or `i64::MAX`.
-    fn network_segment(&self, window_start: i64) -> (i64, &HostNetworkGroup) {
+    /// Returns the networks in effect for the window starting at
+    /// `window_start` and the boundary of the next ones, or `i64::MAX`.
+    fn network_segment(&self, window_start: i64) -> (i64, &NetworkLookup) {
         let next = self
             .network_changes
             .partition_point(|(boundary, _)| *boundary <= window_start);
-        let network = next
+        let networks = next
             .checked_sub(1)
             .and_then(|current| self.network_changes.get(current))
-            .map_or(&self.networks, |(_, network)| network);
+            .map_or(&self.networks, |(_, networks)| networks);
         let next_boundary = self
             .network_changes
             .get(next)
             .map_or(i64::MAX, |(boundary, _)| *boundary);
-        (next_boundary, network)
+        (next_boundary, networks)
     }
 
-    /// Returns whether `value` may have a series, accepting an IP the cap
-    /// still has room for. A refused IP is recorded for the warning of the
-    /// window starting at `window_start`, or of the earliest window not yet
-    /// warned about as due if that one already is.
-    fn admit(&mut self, value: Value, window_start: i64) -> bool {
-        let Value::Ip(ip) = value else {
+    /// Returns whether `value` may be counted, accepting an IP the cap still
+    /// has room for. The cap does not apply to customer networks. A refused IP
+    /// is recorded for the warning of the window starting at `window_start`, or
+    /// of the earliest window not yet warned about as due if that one already
+    /// is.
+    fn admit(&mut self, value: &Value, window_start: i64) -> bool {
+        let Value::Ip(ip) = *value else {
             return true;
         };
         if self.accepted.contains(&ip) {
@@ -698,14 +731,14 @@ impl WindowBuilder {
     }
 
     /// Closes the windows that every stream has passed by `clock`, in time
-    /// order, and returns the frames to write: every value's series of one
+    /// order, and returns the frames to write: every series of one
     /// window, in ascending byte order of their series ids, each in its own
     /// frame. Held events whose window may now be counted are counted, and
     /// their streams resume.
     ///
     /// An ungrouped policy writes no due window without events. A grouped
-    /// policy follows the IP rows of each window with its marker, and closes a
-    /// due window without IP rows from [`Self::marked_from`] on with the
+    /// policy follows the group rows of each window with its marker, and closes a
+    /// due window without group rows from [`Self::marked_from`] on with the
     /// marker `[0, generation]`. Neither writes anything for a window that lies
     /// [`Self::in_closed_periods`], even if it has counted events.
     ///
@@ -745,7 +778,7 @@ impl WindowBuilder {
     /// up to `due`, except that a grouped policy closes nothing before
     /// [`Self::marked_from`] is known.
     ///
-    /// Until then no window has IP rows, and the first event may still belong
+    /// Until then no window has group rows, and the first event may still belong
     /// to any window from [`Self::current`] on, which must then be open to
     /// count it and get its marker.
     fn closable_until(&self, due: i64) -> i64 {
@@ -756,7 +789,7 @@ impl WindowBuilder {
     }
 
     /// Closes the windows of a grouped policy from the earliest not yet due up
-    /// to `target`: those in `closing`, which have IP rows, and every other
+    /// to `target`: those in `closing`, which have group rows, and every other
     /// one from [`Self::marked_from`] on, in time order.
     fn close_grouped(
         &mut self,
@@ -858,7 +891,7 @@ impl WindowBuilder {
                 self.slots,
                 self.slot_size_secs,
                 held.window_start,
-                &held.key,
+                &held.series,
                 time_secs,
                 held.value,
             ) {
@@ -968,9 +1001,9 @@ impl WindowBuilder {
         self.warned = warned.max(due);
         let mut start = warned.max(first);
         while start < due {
-            let (next_boundary, network) = self.network_segment(start);
+            let (next_boundary, networks) = self.network_segment(start);
             let end = due.min(next_boundary);
-            if is_empty(network) {
+            if is_empty(&networks.lists().internal) {
                 while start < end {
                     if self.in_closed_periods(start) {
                         start = start.saturating_add(self.window_size_secs);
@@ -1011,10 +1044,14 @@ impl WindowBuilder {
             self.dropped = 0;
         }
         if !self.corrected.is_empty() {
+            let unit = match self.policy.group_by_unit {
+                GroupByUnit::Ip => "IP",
+                GroupByUnit::OwnedNetwork => "network",
+            };
             warn!(
                 policy_id = %self.policy_id,
                 corrected = self.corrected.len(),
-                "Policy {} corrected or added {} IP rows of a window after its marker",
+                "Policy {} corrected or added {} {unit} rows of a window after its marker",
                 self.policy_id,
                 self.corrected.len()
             );
@@ -1031,21 +1068,21 @@ impl WindowBuilder {
         frames
     }
 
-    /// Returns the frame that writes the `key` row of the last closed window
-    /// again after an event was counted there: the row alone, or for a
-    /// grouped policy's row `added` after the marker, the row and the
-    /// window's new marker.
-    fn correction(&mut self, key: &str, added: bool) -> Option<IngestFrame> {
+    /// Returns the frame that writes the `series` rows of the last closed
+    /// window again after an event was counted there, followed by a grouped
+    /// policy's new marker of the window if one of them was `added` after the
+    /// marker. One frame holds them all, so that no reader sees some of the
+    /// event's rows without the others or the new marker without its rows.
+    fn correction(&mut self, series: &[Arc<str>], added: bool) -> Option<IngestFrame> {
         let last = self.last_closed.as_ref()?;
-        let row = self.row(last, key)?;
-        let marker = self.marker(last).filter(|_| added);
-        if self.generation.is_some() {
-            self.corrected.insert(key.to_owned());
+        let mut rows: Vec<TimeSeries> = series.iter().filter_map(|id| self.row(last, id)).collect();
+        if added {
+            rows.extend(self.marker(last));
         }
-        Some(match marker {
-            Some(marker) => IngestFrame::pair(row, marker),
-            None => IngestFrame::from(row),
-        })
+        if self.generation.is_some() {
+            self.corrected.extend(series.iter().cloned());
+        }
+        IngestFrame::of_rows(rows)
     }
 
     /// Returns the `key` row of `window`: its values, which for a grouped
@@ -1059,11 +1096,12 @@ impl WindowBuilder {
     }
 
     /// Returns a grouped policy's marker of `window`, under the policy id:
-    /// the number of its IP rows and the run's generation. `None` for an
+    /// the number of its group rows and the run's generation. `None` for an
     /// ungrouped policy.
     fn marker(&self, window: &Window) -> Option<TimeSeries> {
         let generation = self.generation?;
-        // At most `max_series` IPs have a row.
+        // One per IP, of which at most `max_series` have a row, or one per
+        // listed customer network.
         let rows = u32::try_from(window.values.len()).unwrap_or(u32::MAX);
         Some(TimeSeries {
             time_series_id: self.policy_id.clone(),
@@ -1080,29 +1118,6 @@ impl WindowBuilder {
 #[allow(clippy::cast_precision_loss)]
 fn generation_value(generation: u64) -> f64 {
     generation as f64
-}
-
-/// Returns the key of the series `value` adds to, given the policy's id: the
-/// policy's own id for an ungrouped policy, and `P/IP` for an IP, with the IP
-/// in its `Display` form.
-fn value_key(policy_id: &str, value: Value) -> Cow<'_, str> {
-    match value {
-        Value::Policy => Cow::Borrowed(policy_id),
-        Value::Ip(ip) => Cow::Owned(format!("{policy_id}/{ip}")),
-    }
-}
-
-/// Returns whether `ip` is one of the hosts of `network`, or lies in one of
-/// its networks or ranges. Addresses are compared as they are: an IPv4
-/// address is never in an IPv6 network or range, nor the reverse.
-fn in_network(network: &HostNetworkGroup, ip: IpAddr) -> bool {
-    network.hosts.contains(&ip)
-        || network.networks.iter().any(|net| net.contains(&ip))
-        || network.ip_ranges.iter().any(|range| {
-            range.start().is_ipv4() == ip.is_ipv4()
-                && range.end().is_ipv4() == ip.is_ipv4()
-                && range.contains(&ip)
-        })
 }
 
 /// Returns whether the closed periods of `sensor` in `periods`, which are
@@ -1127,14 +1142,14 @@ fn is_empty(network: &HostNetworkGroup) -> bool {
     network.hosts.is_empty() && network.networks.is_empty() && network.ip_ranges.is_empty()
 }
 
-/// Adds `value` at `time_secs` to the `key` series of the open window
+/// Adds `value` at `time_secs` to each of `series` in the open window
 /// starting at `start_secs`, creating the window with its first event.
 fn count_open(
     open: &mut BTreeMap<i64, Window>,
     slots: usize,
     slot_size_secs: i64,
     start_secs: i64,
-    key: &str,
+    series: &[Arc<str>],
     time_secs: i64,
     value: f64,
 ) -> Result<()> {
@@ -1142,32 +1157,34 @@ fn count_open(
         start_secs,
         values: BTreeMap::new(),
     });
-    count_in(window, key, slots, slot_size_secs, time_secs, value)
+    count_in(window, series, slots, slot_size_secs, time_secs, value)
 }
 
-/// Adds `value` at `time_secs` to the `key` series of `window`, creating the
-/// series with `slots` zero slots if it has none.
+/// Adds `value` at `time_secs` to each of `series` in `window`, creating one
+/// that the window does not have with `slots` zero slots.
 fn count_in(
     window: &mut Window,
-    key: &str,
+    series: &[Arc<str>],
     slots: usize,
     slot_size_secs: i64,
     time_secs: i64,
     value: f64,
 ) -> Result<()> {
     let slot = slot(slot_size_secs, window.start_secs, time_secs)?;
-    let values = if let Some(values) = window.values.get_mut(key) {
-        values
-    } else {
-        window
-            .values
-            .entry(key.to_owned())
-            .or_insert_with(|| vec![0_f64; slots])
-    };
-    let Some(slot_value) = values.get_mut(slot) else {
-        bail!("cannot access the time slot");
-    };
-    *slot_value += value;
+    for id in series {
+        let values = if let Some(values) = window.values.get_mut(id.as_ref()) {
+            values
+        } else {
+            window
+                .values
+                .entry(id.to_string())
+                .or_insert_with(|| vec![0_f64; slots])
+        };
+        let Some(slot_value) = values.get_mut(slot) else {
+            bail!("cannot access the time slot");
+        };
+        *slot_value += value;
+    }
     Ok(())
 }
 
@@ -1219,6 +1236,7 @@ fn start_time(policy: &TimeSeriesGenerationPolicy, time_secs: i64) -> Result<i64
 )]
 mod tests {
     mod closed;
+    mod owned_networks;
     mod sites;
 
     use std::time::Duration;
@@ -1257,6 +1275,7 @@ mod tests {
             internal_networks: HostNetworkGroup::default(),
             site_rows: Vec::new(),
             site_map: SiteMap::default(),
+            owned_networks: Vec::new(),
         }
     }
 
@@ -2993,6 +3012,24 @@ mod tests {
         }
     }
 
+    /// The networks of a policy grouped by IP, which lists no customer network.
+    fn only_internal(internal: HostNetworkGroup) -> PolicyNetworks {
+        PolicyNetworks {
+            internal,
+            owned: Vec::new(),
+        }
+    }
+
+    /// Returns the changed networks of `builder` by the boundary they apply
+    /// from.
+    fn changes(builder: &WindowBuilder) -> Vec<(i64, PolicyNetworks)> {
+        builder
+            .network_changes
+            .iter()
+            .map(|(boundary, networks)| (*boundary, networks.lists().clone()))
+            .collect()
+    }
+
     /// Delivers a Conn event from `orig` to `resp` at `datetime` on `stream`
     /// and returns the series written.
     fn conn_on(
@@ -3229,7 +3266,7 @@ mod tests {
             for ((name, event), expected) in events.iter().zip(expected) {
                 let counted = match builder.counted_value(0, 0, event, 0) {
                     Some(Value::Ip(ip)) => Some(ip),
-                    Some(Value::Policy) => panic!("a grouped policy counts IPs"),
+                    Some(value) => panic!("a policy grouped by IP counts IPs, not {value:?}"),
                     None => None,
                 };
                 assert_eq!(
@@ -3458,12 +3495,12 @@ mod tests {
         let mut builder = single(&by_source(&["10.0.0.1"]), 0).unwrap();
         from_ip(&mut builder, "2024/1/15 00:05:00", "10.0.0.1");
         from_ip(&mut builder, "2024/1/15 00:10:00", "10.0.0.2");
-        builder.change_networks(of_hosts(&["10.0.0.2"]));
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.2"])));
         assert_eq!(
-            builder.network_changes,
+            changes(&builder),
             [(
                 datetime_from_utc("2024/1/15 01:00:00"),
-                of_hosts(&["10.0.0.2"])
+                only_internal(of_hosts(&["10.0.0.2"]))
             )]
         );
 
@@ -3489,13 +3526,13 @@ mod tests {
     fn each_network_change_applies_from_its_own_boundary() {
         let mut builder = single(&by_source(&["10.0.0.1"]), 0).unwrap();
         from_ip(&mut builder, "2024/1/15 00:05:00", "10.0.0.1");
-        builder.change_networks(of_hosts(&["10.0.0.2"]));
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.2"])));
         from_ip(&mut builder, "2024/1/15 01:05:00", "10.0.0.2");
-        builder.change_networks(of_hosts(&["10.0.0.9"]));
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.9"])));
         // A later change at the same latest event replaces it.
-        builder.change_networks(of_hosts(&["10.0.0.3"]));
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.3"])));
         // A resend of the network in effect adds no boundary.
-        builder.change_networks(of_hosts(&["10.0.0.3"]));
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.3"])));
         assert_eq!(builder.network_changes.len(), 2);
 
         let mut written = Vec::new();
@@ -3525,8 +3562,8 @@ mod tests {
     #[test]
     fn network_change_before_any_event_applies_to_every_window() {
         let mut builder = single(&by_source(&["10.0.0.1"]), 0).unwrap();
-        builder.change_networks(of_hosts(&["10.0.0.2"]));
-        assert_eq!(builder.network_changes, []);
+        builder.change_networks(only_internal(of_hosts(&["10.0.0.2"])));
+        assert_eq!(changes(&builder), []);
         from_ip(&mut builder, "2024/1/15 00:05:00", "10.0.0.1");
         from_ip(&mut builder, "2024/1/15 00:06:00", "10.0.0.2");
         let written = from_ip(&mut builder, "2024/1/15 01:20:00", EXTERNAL);
@@ -3582,7 +3619,7 @@ mod tests {
     fn network_that_becomes_empty_warns_from_its_boundary() {
         let mut builder = single(&by_source(&["10.0.0.1"]), 0).unwrap();
         from_ip(&mut builder, "2024/1/15 00:05:00", "10.0.0.1");
-        builder.change_networks(HostNetworkGroup::default());
+        builder.change_networks(only_internal(HostNetworkGroup::default()));
         let (written, lines) = logged(|| from_ip(&mut builder, "2024/1/15 03:20:00", "10.0.0.1"));
         assert_eq!(
             rows(&written),
@@ -4367,13 +4404,6 @@ mod tests {
             )],
             "no generation and no marker"
         );
-    }
-
-    #[test]
-    fn grouping_by_owned_network_is_rejected() {
-        let mut policy = by_source(&["10.0.0.1"]);
-        policy.group_by_unit = GroupByUnit::OwnedNetwork;
-        assert!(single(&policy, 0).is_err());
     }
 
     // time-handling code against a stable baseline. They prefer integer Unix
