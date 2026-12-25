@@ -2,7 +2,8 @@
 
 ## Compatible Servers
 
-- REview 0.93.0 or higher
+- The first REview that accepts protocol 0.72.0, or a later one. Install it
+  before Crusher: an earlier REview refuses the connection.
 - Giganto 0.42.0 or higher
 
 Both the Manager and Giganto must accept X25519MLKEM768 over TLS 1.3.
