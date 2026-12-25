@@ -1766,8 +1766,8 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "review-protocol"
-version = "0.56.0"
-source = "git+https://github.com/aicers/review-protocol.git?tag=0.56.0#ac76f367d57296ee44ab9db3d5462908e1782d42"
+version = "0.57.0"
+source = "git+https://github.com/aicers/review-protocol.git?tag=0.57.0#507535c8ddb8fcd011ab970782d340e91fc4abf9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -115,6 +115,7 @@ fn policy(input: &Input) -> TimeSeriesGenerationPolicy {
         internal_networks: HostNetworkGroup::default(),
         site_rows: Vec::new(),
         site_map: SiteMap::default(),
+        owned_networks: Vec::new(),
     }
 }
 

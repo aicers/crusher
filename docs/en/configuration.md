@@ -48,9 +48,10 @@ it is refused.
   policy belonged to other customers throughout are not written, so `timestamp`
   stays at the last written window while only such windows pass.
 - Deleting a policy, or changing anything in it but its internal network, its
-  sites and the times in which its sensors belonged to other customers, which
-  restarts it without its checkpoint, removes its `timestamp`. A change to these
-  alone keeps the running policy and its `timestamp`.
+  customer networks, its sites and the times in which its sensors belonged to
+  other customers, which restarts it without its checkpoint, removes its
+  `timestamp`. A change to these alone keeps the running policy and its
+  `timestamp`.
   The `generation` is kept in every case, so that a policy created again with
   the same ID still gets a greater generation.
 - Only Crusher writes the file: do not edit it by hand. A file not in this

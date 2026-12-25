@@ -537,7 +537,7 @@ fn changed_network_still_waits_for_its_boundary_when_the_sites_change() {
     builder
         .feed_on(0, at("2024/1/15 00:05:00"), &conn("10.0.0.1"))
         .unwrap();
-    builder.change_networks(of_hosts(&["10.0.0.2"]));
+    builder.change_networks(only_internal(of_hosts(&["10.0.0.2"])));
     builder.change_sites(SiteAssignments {
         rows: policy.site_rows,
         map: site_map(Some(HERE), Vec::new()),

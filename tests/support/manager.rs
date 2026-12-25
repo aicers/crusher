@@ -12,7 +12,7 @@ use review_protocol::{
 
 /// The protocol version of the review-protocol release crusher is built with,
 /// which its connector announces. The crate does not export it.
-pub(crate) const PROTOCOL_VERSION: &str = "0.72.0";
+pub(crate) const PROTOCOL_VERSION: &str = "0.74.0";
 
 /// Binds a fake Manager with the legacy frame budgets and current protocol.
 ///

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use checkpoint::{Checkpoints, GENERATION_LIMIT};
 use review_protocol::types::{
-    CounterpartScope, GroupByUnit, HostNetworkGroup, PolicySiteRow, SiteMap,
+    CounterpartScope, HostNetworkGroup, PolicyNetwork, PolicySiteRow, SiteMap,
     TimeSeriesGenerationPolicy,
 };
 use tokio::{
@@ -73,12 +73,31 @@ impl SiteAssignments {
     }
 }
 
+/// The networks a grouped policy judges the IPs of its records by: the internal
+/// network, which alone decides whether an IP is internal, and the customer
+/// networks a policy grouped by them counts in. Both come with one policy
+/// message and always take effect together, whichever of them changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PolicyNetworks {
+    pub(crate) internal: HostNetworkGroup,
+    pub(crate) owned: Vec<PolicyNetwork>,
+}
+
+impl PolicyNetworks {
+    pub(crate) fn of(policy: &TimeSeriesGenerationPolicy) -> Self {
+        Self {
+            internal: policy.internal_networks.clone(),
+            owned: policy.owned_networks.clone(),
+        }
+    }
+}
+
 struct PolicyEntry {
     policy: TimeSeriesGenerationPolicy,
     token: CancellationToken,
-    /// The policy's internal network, which its runner follows without a
-    /// restart.
-    networks: watch::Sender<HostNetworkGroup>,
+    /// The policy's internal network and customer networks, which its runner
+    /// follows without a restart.
+    networks: watch::Sender<PolicyNetworks>,
     /// The policy's site assignments, which its runner follows without a
     /// restart.
     sites: watch::Sender<SiteAssignments>,
@@ -86,7 +105,7 @@ struct PolicyEntry {
 
 impl PolicyEntry {
     fn new(policy: TimeSeriesGenerationPolicy) -> Self {
-        let (networks, _) = watch::channel(policy.internal_networks.clone());
+        let (networks, _) = watch::channel(PolicyNetworks::of(&policy));
         let (sites, _) = watch::channel(SiteAssignments::of(&policy));
         Self {
             policy,
@@ -111,9 +130,10 @@ pub(crate) struct StreamPolicy {
     /// grouped policy's run. `None` for an ungrouped policy, whose rows carry
     /// none.
     pub(crate) generation: Option<u64>,
-    /// Changes of the policy's internal network after this view was taken.
-    /// `policy.internal_networks` is the network it starts with.
-    pub(crate) networks: watch::Receiver<HostNetworkGroup>,
+    /// Changes of the policy's internal network and customer networks after
+    /// this view was taken. `policy.internal_networks` and
+    /// `policy.owned_networks` are those it starts with.
+    pub(crate) networks: watch::Receiver<PolicyNetworks>,
     /// Changes of the policy's site assignments after this view was taken.
     /// `policy.site_rows` and `policy.site_map` are those it starts with.
     pub(crate) sites: watch::Receiver<SiteAssignments>,
@@ -433,8 +453,8 @@ struct ReplaceOutcome {
 /// is restarted from the beginning, because the old checkpoint describes the
 /// old content's windows; its write generation is kept, so that its next
 /// request gets a greater one. An ID whose content is the same keeps running
-/// with the policy as received, and its runner is handed a changed internal
-/// network and changed site assignments.
+/// with the policy as received, and its runner is handed changed networks and
+/// changed site assignments.
 fn replace_policies(
     active: &mut HashMap<u32, PolicyEntry>,
     checkpoints: &mut Checkpoints,
@@ -488,10 +508,10 @@ fn replace_policies(
             Entry::Occupied(mut entry) => {
                 if same_content(&entry.get().policy, &policy) {
                     let entry = entry.get_mut();
-                    if entry.policy.internal_networks != policy.internal_networks {
-                        entry
-                            .networks
-                            .send_replace(policy.internal_networks.clone());
+                    if entry.policy.internal_networks != policy.internal_networks
+                        || entry.policy.owned_networks != policy.owned_networks
+                    {
+                        entry.networks.send_replace(PolicyNetworks::of(&policy));
                     }
                     if entry.policy.site_rows != policy.site_rows
                         || entry.policy.site_map != policy.site_map
@@ -520,25 +540,15 @@ fn replace_policies(
 /// Returns why the policy cannot be run, or `None` if it can.
 ///
 /// Only a policy over at least one sensor, of a network kind with a measure
-/// defined on it, is generated, and only an ungrouped one over every
-/// counterpart or one grouped by single IP. Any other policy is treated as
-/// absent from the list: it is not started, a running one is stopped, and its
-/// checkpoint is kept.
+/// defined on it, is generated, and an ungrouped one only over every
+/// counterpart. Any other policy is treated as absent from the list: it is not
+/// started, a running one is stopped, and its checkpoint is kept.
 fn skip_reason(policy: &TimeSeriesGenerationPolicy) -> Option<String> {
-    match policy.group_by {
-        Some(_) if policy.group_by_unit != GroupByUnit::Ip => {
-            return Some(format!(
-                "grouping by {:?} is not supported yet",
-                policy.group_by_unit
-            ));
-        }
-        None if policy.counterpart_scope != CounterpartScope::Any => {
-            return Some(format!(
-                "counterpart scope {:?} needs a group side",
-                policy.counterpart_scope
-            ));
-        }
-        _ => {}
+    if policy.group_by.is_none() && policy.counterpart_scope != CounterpartScope::Any {
+        return Some(format!(
+            "counterpart scope {:?} needs a group side",
+            policy.counterpart_scope
+        ));
     }
     if policy.sensors.is_empty() {
         return Some("no sensor is assigned".to_string());
@@ -549,9 +559,9 @@ fn skip_reason(policy: &TimeSeriesGenerationPolicy) -> Option<String> {
 }
 
 /// Compares every field of the generation spec, which shapes a policy's
-/// series. `internal_networks`, `site_rows` and `site_map`, with its closed
-/// periods, are not part of the spec, so a change to them alone keeps the
-/// running policy and its checkpoint.
+/// series. `internal_networks`, `owned_networks`, `site_rows` and `site_map`,
+/// with its closed periods, are not part of the spec, so a change to them alone
+/// keeps the running policy and its checkpoint.
 fn same_content(a: &TimeSeriesGenerationPolicy, b: &TimeSeriesGenerationPolicy) -> bool {
     a.raw_event_kind == b.raw_event_kind
         && a.measure == b.measure
@@ -641,17 +651,14 @@ mod tests {
             internal_networks: HostNetworkGroup::default(),
             site_rows: Vec::new(),
             site_map: SiteMap::default(),
+            owned_networks: Vec::new(),
         }
     }
 
     type Change = (&'static str, fn(&mut TimeSeriesGenerationPolicy));
 
     /// Changes that make a policy one this generator does not run.
-    const UNSUPPORTED: [Change; 7] = [
-        ("owned network", |p| {
-            p.group_by = Some(EndpointRole::Source);
-            p.group_by_unit = GroupByUnit::OwnedNetwork;
-        }),
+    const UNSUPPORTED: [Change; 6] = [
         ("internal scope", |p| {
             p.counterpart_scope = CounterpartScope::Internal;
         }),
@@ -949,7 +956,10 @@ mod tests {
     ];
 
     /// Spec changes that leave a policy grouped by source runnable.
-    const GROUPED_CHANGES: [Change; 3] = [
+    const GROUPED_CHANGES: [Change; 4] = [
+        ("group_by_unit Ip to OwnedNetwork", |p| {
+            p.group_by_unit = GroupByUnit::OwnedNetwork;
+        }),
         ("group_by Source to Destination", |p| {
             p.group_by = Some(EndpointRole::Destination);
         }),
@@ -963,9 +973,8 @@ mod tests {
     async fn changed_content_restarts_policy_without_its_checkpoint() {
         // Every spec field whose change leaves the policy runnable, from an
         // ungrouped or a grouped base policy. A non-`Any` scope runs only on a
-        // grouped policy, and `OwnedNetwork` only on an ungrouped one; the
-        // other changes skip the policy, as `change_to_unsupported_policy_*`
-        // tests.
+        // grouped policy; on an ungrouped one it skips the policy, as
+        // `change_to_unsupported_policy_*` tests.
         let changes = UNGROUPED_CHANGES
             .iter()
             .map(|change| (false, change))
@@ -1032,75 +1041,77 @@ mod tests {
         .await;
     }
 
+    /// A change of only the internal network, only the customer networks or
+    /// both keeps the running policy, its checkpoint and its write generation.
+    /// The runner receives the two as one pair, a view taken afterwards starts
+    /// with it, so a new request applies it from the checkpoint window on, and
+    /// a resend of the same pair is no change.
     #[tokio::test]
-    async fn internal_networks_change_keeps_policy_and_checkpoint() {
+    async fn networks_change_keeps_the_policy_and_reaches_the_runner_and_later_requests() {
+        const CHANGES: [Change; 4] = [
+            ("internal", |p| {
+                p.internal_networks.networks = vec!["192.168.0.0/16".parse().unwrap()];
+            }),
+            ("owned", |p| {
+                p.owned_networks[0].group.hosts = vec!["10.0.0.2".parse().unwrap()];
+            }),
+            ("renamed", |p| p.owned_networks[0].name = "renamed".into()),
+            ("both", |p| {
+                p.internal_networks = HostNetworkGroup::default();
+                p.owned_networks.clear();
+            }),
+        ];
         run_test(async {
-            let h = Harness::new(r#"{"42":{"timestamp":100}}"#).await;
-            h.handle.replace_policies(vec![policy(42)]).await.unwrap();
-            let token = h.handle.get_policy_token(42).await.unwrap();
-            let mut snapshot = h.handle.subscribe();
-            snapshot.borrow_and_update();
-            let mut changed = policy(42);
-            changed.internal_networks = HostNetworkGroup {
-                hosts: vec!["10.0.0.1".parse().unwrap()],
-                networks: vec!["192.168.0.0/16".parse().unwrap()],
-                ip_ranges: Vec::new(),
-            };
-            h.handle.replace_policies(vec![changed]).await.unwrap();
-            assert!(!snapshot.has_changed().unwrap());
-            assert!(!token.is_cancelled());
-            assert_eq!(h.saved(), HashMap::from([("42".into(), 100)]));
-            assert_eq!(
-                h.handle.stream_policy(42).await.unwrap().unwrap().start,
-                100
-            );
-            h.finish().await;
-        })
-        .await;
-    }
+            for (what, change) in CHANGES {
+                let h = Harness::new(r#"{"42":{"timestamp":100}}"#).await;
+                let mut original = grouped(42);
+                original.group_by_unit = GroupByUnit::OwnedNetwork;
+                original.internal_networks.hosts = vec!["10.0.0.1".parse().unwrap()];
+                original.owned_networks = vec![PolicyNetwork {
+                    name: "office".into(),
+                    group: original.internal_networks.clone(),
+                }];
+                h.handle
+                    .replace_policies(vec![original.clone()])
+                    .await
+                    .unwrap();
+                let mut running = h.handle.stream_policy(42).await.unwrap().unwrap();
+                assert!(!running.networks.has_changed().unwrap(), "{what}");
+                let mut snapshot = h.handle.subscribe();
+                snapshot.borrow_and_update();
+                let before = h.checkpoints();
 
-    /// A running policy's view follows a changed internal network, and a
-    /// view taken afterwards starts with it, so a new request applies it from
-    /// the checkpoint window on. A resend of the same network is no change.
-    #[tokio::test]
-    async fn internal_networks_change_reaches_the_runner_and_later_requests() {
-        run_test(async {
-            let h = Harness::new(r#"{"42":{"timestamp":100}}"#).await;
-            let mut grouped = policy(42);
-            grouped.group_by = Some(EndpointRole::Source);
-            h.handle
-                .replace_policies(vec![grouped.clone()])
-                .await
-                .unwrap();
-            let mut running = h.handle.stream_policy(42).await.unwrap().unwrap();
-            assert!(!running.networks.has_changed().unwrap());
+                let mut changed = original;
+                change(&mut changed);
+                h.handle
+                    .replace_policies(vec![changed.clone()])
+                    .await
+                    .unwrap();
+                assert!(!snapshot.has_changed().unwrap(), "{what}: no new request");
+                assert!(!running.token.is_cancelled(), "{what}: keeps running");
+                assert_eq!(h.checkpoints(), before, "{what}: checkpoint kept");
+                assert!(running.networks.has_changed().unwrap(), "{what}");
+                assert_eq!(
+                    *running.networks.borrow_and_update(),
+                    PolicyNetworks {
+                        internal: changed.internal_networks.clone(),
+                        owned: changed.owned_networks.clone(),
+                    },
+                    "{what}: both lists arrive together"
+                );
 
-            let networks = HostNetworkGroup {
-                hosts: vec!["10.0.0.1".parse().unwrap()],
-                networks: Vec::new(),
-                ip_ranges: Vec::new(),
-            };
-            let mut changed = grouped.clone();
-            changed.internal_networks = networks.clone();
-            h.handle
-                .replace_policies(vec![changed.clone()])
-                .await
-                .unwrap();
-            assert!(running.networks.has_changed().unwrap());
-            assert_eq!(*running.networks.borrow_and_update(), networks);
-            assert!(!running.token.is_cancelled());
+                let later = h.handle.stream_policy(42).await.unwrap().unwrap();
+                assert_eq!(later.policy, changed, "{what}");
+                assert_eq!(later.start, 100, "{what}");
+                assert!(!later.networks.has_changed().unwrap(), "{what}");
 
-            let later = h.handle.stream_policy(42).await.unwrap().unwrap();
-            assert_eq!(later.policy.internal_networks, networks);
-            assert_eq!(later.start, 100);
-            assert!(!later.networks.has_changed().unwrap());
-
-            h.handle.replace_policies(vec![changed]).await.unwrap();
-            assert!(
-                !running.networks.has_changed().unwrap(),
-                "the same network is not sent again"
-            );
-            h.finish().await;
+                h.handle.replace_policies(vec![changed]).await.unwrap();
+                assert!(
+                    !running.networks.has_changed().unwrap(),
+                    "{what}: the same networks are not sent again"
+                );
+                h.finish().await;
+            }
         })
         .await;
     }
@@ -1222,7 +1233,6 @@ mod tests {
         assert_eq!(
             reasons,
             [
-                "grouping by OwnedNetwork is not supported yet",
                 "counterpart scope Internal needs a group side",
                 "counterpart scope External needs a group side",
                 "no sensor is assigned",
@@ -1241,10 +1251,17 @@ mod tests {
                 CounterpartScope::Internal,
                 CounterpartScope::External,
             ] {
-                let mut grouped = policy(42);
-                grouped.group_by = Some(group_by);
-                grouped.counterpart_scope = scope;
-                assert_eq!(skip_reason(&grouped), None, "{group_by:?} {scope:?} runs");
+                for unit in [GroupByUnit::Ip, GroupByUnit::OwnedNetwork] {
+                    let mut grouped = policy(42);
+                    grouped.group_by = Some(group_by);
+                    grouped.group_by_unit = unit;
+                    grouped.counterpart_scope = scope;
+                    assert_eq!(
+                        skip_reason(&grouped),
+                        None,
+                        "{group_by:?} {unit:?} {scope:?} runs"
+                    );
+                }
             }
         }
     }
