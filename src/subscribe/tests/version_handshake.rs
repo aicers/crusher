@@ -326,7 +326,7 @@ async fn serve_resumed(
                 .await
                 .expect("the policy's stream is requested")
                 .unwrap();
-            assert_eq!(request.id, DEFAULT_POLICY_ID.to_string());
+            assert_eq!(request.id, format!("{DEFAULT_POLICY_ID}/0"));
             peer
         }
     }

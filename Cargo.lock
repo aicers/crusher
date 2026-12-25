@@ -994,8 +994,8 @@ dependencies = [
 
 [[package]]
 name = "giganto-client"
-version = "0.39.0"
-source = "git+https://github.com/aicers/giganto-client.git?tag=0.39.0#5b60e3e108d38f5d4f3de02c7a7a98c4a23493ef"
+version = "0.40.0"
+source = "git+https://github.com/aicers/giganto-client.git?tag=0.40.0#f384735b19ab6b0eb67d39adc149d867de414f16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1470,8 +1470,8 @@ dependencies = [
 
 [[package]]
 name = "oinq"
-version = "0.14.2"
-source = "git+https://github.com/petabi/oinq.git?tag=0.14.2#66bdb65706722f75223b1f009c921333d3e55f08"
+version = "0.15.1"
+source = "git+https://github.com/petabi/oinq.git?tag=0.15.1#15ec0bf2ceb7759d617e94780917026f90c921d3"
 dependencies = [
  "bincode 2.0.1",
  "futures",
@@ -1766,10 +1766,11 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "review-protocol"
-version = "0.41.1"
-source = "git+https://github.com/aicers/review-protocol.git?tag=0.41.1#c6988cb7202ba835c1b39fb18bc8fa2d5795b023"
+version = "0.53.0"
+source = "git+https://github.com/aicers/review-protocol.git?tag=0.53.0#ebaa3be92280d9244d67596c2f13d3ff89b3631f"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bincode 2.0.1",
  "ipnet",
  "jiff",
@@ -1780,6 +1781,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_repr",
+ "sha1",
  "structured",
  "thiserror",
  "tokio",

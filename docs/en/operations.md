@@ -92,18 +92,53 @@ every sensor of the policy has passed the window's end:
   again, Crusher rebuilds it from the events the Data Store holds and writes
   the last written window once more. If a sensor's stream ends on its own, the
   policy's windows are not written until Crusher reconnects or restarts.
-- A new policy is built over all events the Data Store holds.
-- A policy's source and destination address filters apply to live and stored
-  events alike.
+- A new policy is built over all events the Data Store holds. It counts those
+  that were of its site at their own time (see [Sites](#sites)).
+- A policy's source and destination address filters and its site apply to live
+  and stored events alike.
 
-Crusher adds up every event of every sensor of a policy and cannot tell
-whether two sensors saw the same communication. When assigning several
-sensors to one policy, the operator is responsible for two conditions that
-Crusher cannot check:
+Crusher adds up the events of a policy's site from every sensor of the policy
+and cannot tell whether two sensors saw the same communication. When assigning
+several sensors to one policy, the operator is responsible for two conditions
+within the policy's site that Crusher cannot check:
 
-- The IP addresses the sensors monitor do not overlap.
-- No communication is seen by more than one of the sensors. A communication
-  that two sensors both see is counted twice.
+- The IP addresses the sensors monitor in that site do not overlap. The same
+  addresses may be in use in another site, whose events the policy does not
+  count.
+- No communication is seen by more than one of the sensors in that site. A
+  communication that two of them both see is counted twice.
+
+## Sites
+
+A customer can have several networks that use the same private addresses. The
+Manager tells them apart by site: it assigns each sensor to a site, and can
+assign a single capture channel of a sensor, an input port together with a
+channel VLAN or without one, to another. The assignments can change over time.
+A policy has one site and counts only the events of that site:
+
+- An event counts only if the site of the channel it was captured on and the
+  site of the policy are both known and are the same. Both are taken at the
+  event's own time, not at the start of its window, so a window that spans a
+  change counts each event by the assignment at that event's time.
+- Stored events are judged in the same way. A new policy counts, of all the
+  events the Data Store holds, only those from the times when their channel was
+  in the policy's site.
+- An event of another site is treated like one the address filters reject: it
+  writes no series, takes no place among the 10,000 IPs of a grouped policy, and
+  is not reported as dropped, but it still moves its stream past a window. A
+  grouped policy thus writes `[0, generation]` for a window whose events were
+  all of another site.
+- A change of the sites alone does not restart the policy or discard its resume
+  position. The new assignments apply to every event Crusher reads after it
+  receives them, without waiting for the next window. What was counted before
+  stays: events read after a change took effect but before Crusher received it
+  are counted by the earlier assignment. When the policy's streams are requested
+  again, after a restart or a reconnect, the current assignments apply from
+  where the policy resumes.
+- The Manager sends a limited history of the assignments. An event older than
+  that history is judged by the earliest assignment in it.
+- If the Manager gives a policy no site, the policy counts the events of every
+  site.
 
 ## Per-IP Series
 
@@ -128,12 +163,12 @@ of its IPs follow the rules above together:
   An ungrouped policy must count every counterpart; one with another scope is
   skipped with a warning naming the policy ID, as is a policy grouped by
   customer network, which Crusher does not support yet.
-- The events of every sensor of the policy for the same IP add into the same
-  series. When a window is written, the rows of all its IPs are written
-  together, in ascending order of their series IDs, so a quiet IP's window is
-  written when the policy's window closes, not when that IP next appears. An
-  event that arrives after its window was written corrects that IP's row, or
-  adds a row for an IP that had none in the window.
+- The events of the policy's site for the same IP add into the same series,
+  whichever sensor of the policy they come from. When a window is written, the
+  rows of all its IPs are written together, in ascending order of their series
+  IDs, so a quiet IP's window is written when the policy's window closes, not
+  when that IP next appears. An event that arrives after its window was written
+  corrects that IP's row, or adds a row for an IP that had none in the window.
 - A change to the policy's internal network alone does not restart the policy
   or discard its resume position. The new network applies from the window
   after the one containing the latest event the policy has received; earlier
@@ -193,15 +228,15 @@ An ungrouped policy writes no marker and no generation.
   back. Crusher stores it in the `last_timestamp_data` file before it writes
   any row of it.
 - A grouped policy closes every window, including one in which no IP was
-  counted, such as a window whose internal network is empty, and writes the
-  marker `[0, generation]` for it. Such a window closes like every other
-  window, once every stream of the policy has passed it: by delivering an
-  event more than 900 seconds past its end, or, after its replay has ended,
-  by being quiet for 30 seconds while the clock is at least 900 seconds past
-  its end. On a quiet source, it is thus written about 15 minutes after its
-  end, with no further event. Windows close in time order. A new policy
-  writes no marker for the windows before the one of the first event it
-  receives.
+  counted, such as a window whose internal network is empty or whose events were
+  all of another site, and writes the marker `[0, generation]` for it. Such a
+  window closes like every other window, once every stream of the policy has
+  passed it: by delivering an event more than 900 seconds past its end, or,
+  after its replay has ended, by being quiet for 30 seconds while the clock is
+  at least 900 seconds past its end. On a quiet source, it is thus written about
+  15 minutes after its end, with no further event. Windows close in time order.
+  A new policy writes no marker for the windows before the one of the first
+  event it receives.
 - When Crusher requests the policy's streams again, it rewrites the window
   where the policy resumes and every later one with the new generation: the
   IP rows first, then the new marker. An IP the new run no longer counts

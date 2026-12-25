@@ -4,6 +4,8 @@
 //! stored events, its replay-end frame and its realtime events, when the test
 //! needs them.
 
+mod sites;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -176,12 +178,13 @@ impl Bundle {
         (connection, requests)
     }
 
-    /// Waits for `count` stream requests and opens a stream for each.
+    /// Waits for `count` stream requests and opens a stream for each, in the
+    /// order of the requests.
     async fn open_streams(&self, count: usize) -> Vec<GigantoStream> {
         let (connection, _) = self.requests(count).await;
         let mut streams = Vec::with_capacity(count);
-        for _ in 0..count {
-            streams.push(GigantoStream::open(&connection, POLICY_ID).await);
+        for order in 0..count {
+            streams.push(GigantoStream::open(&connection, order).await);
         }
         streams
     }
@@ -244,9 +247,11 @@ impl Bundle {
 struct GigantoStream(SendStream);
 
 impl GigantoStream {
-    async fn open(connection: &Connection, id: u32) -> Self {
+    /// Opens the stream that answers the request of [`POLICY_ID`] with
+    /// `order`.
+    async fn open(connection: &Connection, order: usize) -> Self {
         let mut stream = connection.open_uni().await.unwrap();
-        send_raw(&mut stream, id.to_string().as_bytes())
+        send_raw(&mut stream, format!("{POLICY_ID}/{order}").as_bytes())
             .await
             .unwrap();
         Self(stream)
@@ -353,9 +358,9 @@ impl LogCapture {
 }
 
 /// A two-sensor policy sends one request per sensor with the same start and
-/// id. The events of both streams add into the same window and slot, a third
-/// stream with the policy's id is dropped, and the window closes only once
-/// both streams have passed its end plus the grace.
+/// the id `<policy id>/<order>`. The events of both streams add into the same
+/// window and slot, a stream of an order that was not requested is dropped, and
+/// the window closes only once both streams have passed its end plus the grace.
 #[serial]
 #[tokio::test]
 async fn two_sensor_policy_adds_both_streams_into_one_window() {
@@ -366,15 +371,15 @@ async fn two_sensor_policy_adds_both_streams_into_one_window() {
         .map(|(_, _, request)| request.sensor.as_deref())
         .collect();
     assert_eq!(sensors, [Some("s1"), Some("s2")]);
-    for (_, record_type, request) in &requests {
+    for (order, (_, record_type, request)) in requests.iter().enumerate() {
         assert_eq!(*record_type, RequestStreamRecord::Conn);
-        assert_eq!(request.id, POLICY_ID.to_string());
+        assert_eq!(request.id, format!("{POLICY_ID}/{order}"));
         assert_eq!(request.start, 0, "both start at the policy's checkpoint");
     }
 
-    let mut first = GigantoStream::open(&connection, POLICY_ID).await;
-    let mut second = GigantoStream::open(&connection, POLICY_ID).await;
-    let mut third = GigantoStream::open(&connection, POLICY_ID).await;
+    let mut first = GigantoStream::open(&connection, 0).await;
+    let mut second = GigantoStream::open(&connection, 1).await;
+    let mut third = GigantoStream::open(&connection, 2).await;
     first.event(BASE_TS_NANOS).await;
     first.event(BASE_TS_NANOS + 1).await;
     second.event(BASE_TS_NANOS + 2).await;
@@ -477,7 +482,7 @@ async fn stalled_streams_hold_the_window_open_with_a_warning() {
     )
     .await;
     let (connection, _) = bundle.requests(2).await;
-    let mut first = GigantoStream::open(&connection, POLICY_ID).await;
+    let mut first = GigantoStream::open(&connection, 0).await;
     first.event(BASE_TS_NANOS).await;
     first.replay_end().await;
     bundle
@@ -487,7 +492,7 @@ async fn stalled_streams_hold_the_window_open_with_a_warning() {
                     opened streams are still replaying";
     assert!(logs.count(unopened) >= 2, "warned each period");
 
-    let mut second = GigantoStream::open(&connection, POLICY_ID).await;
+    let mut second = GigantoStream::open(&connection, 1).await;
     second.event(BASE_TS_NANOS + 1).await;
     bundle
         .assert_no_window("a replaying stream before the window's end plus the grace")
@@ -663,7 +668,7 @@ async fn changed_policy_is_requested_again_once_every_stream_arrived() {
 
     // One of the two streams has arrived when the policy changes.
     let (connection, _) = bundle.requests(2).await;
-    let _first = GigantoStream::open(&connection, POLICY_ID).await;
+    let _first = GigantoStream::open(&connection, 0).await;
     bundle
         .review
         .time_series_generation_policy_list(&[changed(Measure::Sum(ConnField::Duration))])
@@ -684,8 +689,8 @@ async fn changed_policy_is_requested_again_once_every_stream_arrived() {
     // Both streams arrive before the next change: the window closes only once
     // both have passed it, so its write shows that both were bound.
     let mut streams = [
-        GigantoStream::open(&replaced, POLICY_ID).await,
-        GigantoStream::open(&replaced, POLICY_ID).await,
+        GigantoStream::open(&replaced, 0).await,
+        GigantoStream::open(&replaced, 1).await,
     ];
     for stream in &mut streams {
         stream.event(BASE_TS_NANOS).await;
@@ -719,9 +724,9 @@ async fn every_stream_of_a_policy_over_the_default_stream_limit_opens() {
     let bundle = Bundle::start(policy, None, event_time_only()).await;
     let (connection, _) = bundle.requests(SENSORS).await;
     let mut streams = Vec::with_capacity(SENSORS);
-    for _ in 0..SENSORS {
+    for order in 0..SENSORS {
         streams.push(
-            timeout(TEST_TIMEOUT, GigantoStream::open(&connection, POLICY_ID))
+            timeout(TEST_TIMEOUT, GigantoStream::open(&connection, order))
                 .await
                 .expect("crusher lets Giganto open every requested stream"),
         );
@@ -756,7 +761,7 @@ async fn stall_warning_is_logged_while_another_stream_keeps_replaying() {
     )
     .await;
     let (connection, _) = bundle.requests(2).await;
-    let mut replaying = GigantoStream::open(&connection, POLICY_ID).await;
+    let mut replaying = GigantoStream::open(&connection, 0).await;
     let unopened = "Policy 1 holds its windows open: 1 of its 2 streams have not opened and 1 \
                     opened streams are still replaying";
     let burst_end = Instant::now() + BURST;
@@ -972,7 +977,7 @@ async fn reconnect_rewrites_from_the_checkpoint_with_a_new_generation() {
             request.start, BASE_WINDOW_START_NANOS,
             "from the checkpoint"
         );
-        let mut stream = GigantoStream::open(&connection, POLICY_ID).await;
+        let mut stream = GigantoStream::open(&connection, 0).await;
         stream.conn(in_window(0, 5), "10.0.0.1", EXTERNAL).await;
         stream.conn(past_grace(0), EXTERNAL, EXTERNAL).await;
         let written = [bundle.next_window().await, bundle.next_window().await];

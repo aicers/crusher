@@ -10,7 +10,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use checkpoint::{Checkpoints, GENERATION_LIMIT};
 use review_protocol::types::{
-    CounterpartScope, GroupByUnit, HostNetworkGroup, TimeSeriesGenerationPolicy,
+    CounterpartScope, GroupByUnit, HostNetworkGroup, PolicySiteRow, SiteMap,
+    TimeSeriesGenerationPolicy,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -53,21 +54,44 @@ enum PolicyCommand {
     },
 }
 
+/// What tells a policy which records are of its site: its own site over time
+/// and the site map of its sensors. Both come with one policy message and
+/// replace the earlier ones together.
+#[derive(Clone, Debug)]
+pub(crate) struct SiteAssignments {
+    pub(crate) rows: Vec<PolicySiteRow>,
+    pub(crate) map: SiteMap,
+}
+
+impl SiteAssignments {
+    fn of(policy: &TimeSeriesGenerationPolicy) -> Self {
+        Self {
+            rows: policy.site_rows.clone(),
+            map: policy.site_map.clone(),
+        }
+    }
+}
+
 struct PolicyEntry {
     policy: TimeSeriesGenerationPolicy,
     token: CancellationToken,
     /// The policy's internal network, which its runner follows without a
     /// restart.
     networks: watch::Sender<HostNetworkGroup>,
+    /// The policy's site assignments, which its runner follows without a
+    /// restart.
+    sites: watch::Sender<SiteAssignments>,
 }
 
 impl PolicyEntry {
     fn new(policy: TimeSeriesGenerationPolicy) -> Self {
         let (networks, _) = watch::channel(policy.internal_networks.clone());
+        let (sites, _) = watch::channel(SiteAssignments::of(&policy));
         Self {
             policy,
             token: CancellationToken::new(),
             networks,
+            sites,
         }
     }
 }
@@ -89,6 +113,9 @@ pub(crate) struct StreamPolicy {
     /// Changes of the policy's internal network after this view was taken.
     /// `policy.internal_networks` is the network it starts with.
     pub(crate) networks: watch::Receiver<HostNetworkGroup>,
+    /// Changes of the policy's site assignments after this view was taken.
+    /// `policy.site_rows` and `policy.site_map` are those it starts with.
+    pub(crate) sites: watch::Receiver<SiteAssignments>,
 }
 
 /// Commands and ACKs share one owner. Dropping the last handle lets that owner
@@ -336,6 +363,7 @@ async fn run_actor(
                     policy: entry.policy.clone(),
                     token: entry.token.clone(),
                     networks: entry.networks.subscribe(),
+                    sites: entry.sites.subscribe(),
                 };
                 let _ = reply.send(Ok(Some(state)));
             }
@@ -405,7 +433,7 @@ struct ReplaceOutcome {
 /// old content's windows; its write generation is kept, so that its next
 /// request gets a greater one. An ID whose content is the same keeps running
 /// with the policy as received, and its runner is handed a changed internal
-/// network.
+/// network and changed site assignments.
 fn replace_policies(
     active: &mut HashMap<u32, PolicyEntry>,
     checkpoints: &mut Checkpoints,
@@ -464,6 +492,11 @@ fn replace_policies(
                             .networks
                             .send_replace(policy.internal_networks.clone());
                     }
+                    if entry.policy.site_rows != policy.site_rows
+                        || entry.policy.site_map != policy.site_map
+                    {
+                        entry.sites.send_replace(SiteAssignments::of(&policy));
+                    }
                     entry.policy = policy;
                     continue;
                 }
@@ -515,8 +548,8 @@ fn skip_reason(policy: &TimeSeriesGenerationPolicy) -> Option<String> {
 }
 
 /// Compares every field of the generation spec, which shapes a policy's
-/// series. `internal_networks` is not part of the spec, so a change to it alone
-/// keeps the running policy and its checkpoint.
+/// series. `internal_networks`, `site_rows` and `site_map` are not part of the
+/// spec, so a change to them alone keeps the running policy and its checkpoint.
 fn same_content(a: &TimeSeriesGenerationPolicy, b: &TimeSeriesGenerationPolicy) -> bool {
     a.raw_event_kind == b.raw_event_kind
         && a.measure == b.measure
@@ -604,6 +637,8 @@ mod tests {
             sensors: vec!["test".into()],
             time_series_type: None,
             internal_networks: HostNetworkGroup::default(),
+            site_rows: Vec::new(),
+            site_map: SiteMap::default(),
         }
     }
 
@@ -1064,6 +1099,70 @@ mod tests {
                 "the same network is not sent again"
             );
             h.finish().await;
+        })
+        .await;
+    }
+
+    /// A change of only the site rows or only the site map keeps the running
+    /// policy, its checkpoint and its write generation. The runner receives
+    /// rows and map together, a view taken afterwards starts with them, and a
+    /// resend of the same ones is no change.
+    #[tokio::test]
+    async fn site_change_keeps_the_policy_and_reaches_the_runner_and_later_requests() {
+        const CHANGES: [Change; 2] = [
+            ("rows", |p| {
+                p.site_rows = vec![PolicySiteRow {
+                    from: i64::MIN,
+                    site: "a".into(),
+                }];
+            }),
+            ("map", |p| p.site_map.default_site = Some("a".into())),
+        ];
+        run_test(async {
+            for (what, change) in CHANGES {
+                let h = Harness::new(r#"{"42":{"timestamp":100}}"#).await;
+                let mut changed = policy(42);
+                changed.group_by = Some(EndpointRole::Source);
+                h.handle
+                    .replace_policies(vec![changed.clone()])
+                    .await
+                    .unwrap();
+                let mut running = h.handle.stream_policy(42).await.unwrap().unwrap();
+                assert!(!running.sites.has_changed().unwrap(), "{what}");
+                let stored = std::fs::read_to_string(&h.path).unwrap();
+                let mut snapshot = h.handle.subscribe();
+                snapshot.borrow_and_update();
+
+                change(&mut changed);
+                h.handle
+                    .replace_policies(vec![changed.clone()])
+                    .await
+                    .unwrap();
+                assert!(!snapshot.has_changed().unwrap(), "{what}: not requested");
+                assert!(!running.token.is_cancelled(), "{what}: keeps running");
+                assert_eq!(
+                    std::fs::read_to_string(&h.path).unwrap(),
+                    stored,
+                    "{what}: checkpoint and generation are kept"
+                );
+                assert!(running.sites.has_changed().unwrap(), "{what}");
+                let sites = running.sites.borrow_and_update().clone();
+                assert_eq!(sites.rows, changed.site_rows, "{what}");
+                assert_eq!(sites.map, changed.site_map, "{what}");
+                assert!(!running.networks.has_changed().unwrap(), "{what}");
+
+                let later = h.handle.stream_policy(42).await.unwrap().unwrap();
+                assert_eq!(later.policy, changed, "{what}");
+                assert_eq!(later.start, 100, "{what}");
+                assert!(!later.sites.has_changed().unwrap(), "{what}");
+
+                h.handle.replace_policies(vec![changed]).await.unwrap();
+                assert!(
+                    !running.sites.has_changed().unwrap(),
+                    "{what}: the same sites are not sent again"
+                );
+                h.finish().await;
+            }
         })
         .await;
     }

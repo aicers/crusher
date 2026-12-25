@@ -21,14 +21,15 @@ use giganto_client::{
     frame::{RecvError, send_raw},
     ingest::{
         network::{
-            Bootp, Conn, DceRpc, Dhcp, Dns, Ftp, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt,
-            Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
+            Bootp, CaptureOrigin, Conn, DceRpc, Dhcp, Dns, Ftp, Http, Icmp, Kerberos, Ldap,
+            MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
         },
         receive_ack_timestamp, send_record_header,
     },
     publish::{
-        TimeSeriesGeneratorData, receive_time_series_generator_data,
-        receive_time_series_generator_stream_start_message, send_stream_request,
+        TimeSeriesGeneratorData, TimeSeriesGeneratorStreamStart,
+        receive_time_series_generator_data, receive_time_series_generator_stream_start_message,
+        send_stream_request,
         stream::{RequestStreamRecord, RequestTimeSeriesGeneratorStream, StreamRequestPayload},
     },
 };
@@ -284,7 +285,9 @@ pub(crate) fn stream_record(kind: PolicyRawEventKind) -> Result<RequestStreamRec
         | PolicyRawEventKind::SysmonConfigChange
         | PolicyRawEventKind::SysmonError
         | PolicyRawEventKind::Amsi
-        | PolicyRawEventKind::Etw => {
+        | PolicyRawEventKind::Etw
+        | PolicyRawEventKind::HostState
+        | PolicyRawEventKind::EndpointVerdict => {
             bail!("{kind:?} is not a network raw event kind")
         }
     })
@@ -384,6 +387,32 @@ impl Event {
             Self::Smtp(evt) => evt.resp_addr,
             Self::Ssh(evt) => evt.resp_addr,
             Self::Tls(evt) => evt.resp_addr,
+        }
+    }
+
+    /// Returns the point where the traffic of the event was captured.
+    fn origin(&self) -> &CaptureOrigin {
+        match self {
+            Self::Bootp(evt) => &evt.origin,
+            Self::Conn(evt) => &evt.origin,
+            Self::DceRpc(evt) => &evt.origin,
+            Self::Dhcp(evt) => &evt.origin,
+            Self::Dns(evt) => &evt.origin,
+            Self::Ftp(evt) => &evt.origin,
+            Self::Http(evt) => &evt.origin,
+            Self::Icmp(evt) => &evt.origin,
+            Self::Kerberos(evt) => &evt.origin,
+            Self::Ldap(evt) => &evt.origin,
+            Self::MalformedDns(evt) => &evt.origin,
+            Self::Mqtt(evt) => &evt.origin,
+            Self::Nfs(evt) => &evt.origin,
+            Self::Ntlm(evt) => &evt.origin,
+            Self::Radius(evt) => &evt.origin,
+            Self::Rdp(evt) => &evt.origin,
+            Self::Smb(evt) => &evt.origin,
+            Self::Smtp(evt) => &evt.origin,
+            Self::Ssh(evt) => &evt.origin,
+            Self::Tls(evt) => &evt.origin,
         }
     }
 
@@ -941,27 +970,34 @@ async fn publish_connection_control(
 }
 
 /// The stream requests of one policy sent on one Publish connection, one per
-/// sensor, and how many of Giganto's inbound streams for them have arrived.
+/// sensor, and which of Giganto's inbound streams for them have arrived.
 struct PublishRequest {
     state: StreamPolicy,
-    /// The number of streams requested: one per sensor of the policy.
-    expected: usize,
-    answered: usize,
+    /// Whether the stream of each request has arrived, by the order of the
+    /// request: the position of its sensor in the policy's `sensors`.
+    answered: Vec<bool>,
     /// Hands each inbound stream to the policy's runner.
-    streams: mpsc::UnboundedSender<RecvStream>,
+    streams: mpsc::UnboundedSender<SensorStream>,
+}
+
+/// An inbound generator stream and the position of its sensor in the `sensors`
+/// of the policy it was requested for.
+struct SensorStream {
+    index: usize,
+    recv: RecvStream,
 }
 
 impl PublishRequest {
     fn all_answered(&self) -> bool {
-        self.answered >= self.expected
+        self.answered.iter().all(|answered| *answered)
     }
 }
 
 /// The stream requests of one Publish connection, keyed by policy ID. Giganto
-/// names an inbound stream only by policy ID, so the dispatcher binds it to the
-/// request recorded here, not to the policy's current content. The streams of
-/// one policy are not told apart: each binds to the policy's request until as
-/// many have arrived as were requested.
+/// names an inbound stream by the policy ID and the order of the request it
+/// answers, so the dispatcher binds it to the request recorded here, not to the
+/// policy's current content. The order gives the sensor of the stream, whatever
+/// order the streams arrive in.
 #[derive(Clone, Default)]
 struct PublishRequests(Arc<Mutex<HashMap<u32, PublishRequest>>>);
 
@@ -972,16 +1008,23 @@ impl PublishRequests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Binds an inbound stream for `id` to the request it answers, and returns
-    /// where to hand it. `None` means no request is waiting for another
-    /// stream, or its policy was deleted or replaced since.
-    fn answer(&self, id: u32) -> Option<mpsc::UnboundedSender<RecvStream>> {
+    /// Binds an inbound stream to the request it answers, and returns the
+    /// position of its sensor and where to hand it. `None` means that no
+    /// request of that order was sent for the policy or its stream has already
+    /// arrived, neither of which counts as an arrival, or that the policy was
+    /// deleted or replaced since.
+    fn answer(
+        &self,
+        start: TimeSeriesGeneratorStreamStart,
+    ) -> Option<(usize, mpsc::UnboundedSender<SensorStream>)> {
+        let index = usize::try_from(start.order).ok()?;
         let mut requests = self.lock();
-        let request = requests
-            .get_mut(&id)
-            .filter(|request| !request.all_answered())?;
-        request.answered += 1;
-        (!request.state.token.is_cancelled()).then(|| request.streams.clone())
+        let request = requests.get_mut(&start.policy_id)?;
+        let answered = request.answered.get_mut(index)?;
+        if std::mem::replace(answered, true) {
+            return None;
+        }
+        (!request.state.token.is_cancelled()).then(|| (index, request.streams.clone()))
     }
 }
 
@@ -998,7 +1041,7 @@ struct PolicyRunners {
 impl PolicyRunners {
     /// Starts the runner of the request `state` was sent with, and returns the
     /// sender the dispatcher hands that request's inbound streams to.
-    fn spawn(&self, state: StreamPolicy) -> mpsc::UnboundedSender<RecvStream> {
+    fn spawn(&self, state: StreamPolicy) -> mpsc::UnboundedSender<SensorStream> {
         let (stream_send, stream_recv) = mpsc::unbounded_channel();
         let series = self.series.clone();
         let connection_token = self.lifecycle.token.clone();
@@ -1103,8 +1146,7 @@ async fn send_policy_requests(
                 id,
                 PublishRequest {
                     state: state.clone(),
-                    expected: state.policy.sensors.len(),
-                    answered: 0,
+                    answered: vec![false; state.policy.sensors.len()],
                     streams,
                 },
             );
@@ -1316,17 +1358,18 @@ fn is_tls_refusal(error: &ConnectionError) -> bool {
 /// The Publish control task owns the request stream and writes requests in order.
 ///
 /// Sends one generator stream request per sensor of the policy, all from the
-/// policy's checkpoint.
+/// policy's checkpoint. The ID of each names the policy and the order of the
+/// request, which is the position of its sensor in the policy's `sensors`.
 async fn process_network_stream(
     send: &mut SendStream,
     state: &StreamPolicy,
     record_type: RequestStreamRecord,
 ) -> Result<()> {
     let policy = &state.policy;
-    for sensor in &policy.sensors {
+    for (order, sensor) in policy.sensors.iter().enumerate() {
         let request = RequestTimeSeriesGeneratorStream {
             start: state.start,
-            id: policy.id.to_string(),
+            id: format!("{}/{order}", policy.id),
             src_ip: policy.src_ip,
             dst_ip: policy.dst_ip,
             sensor: Some(sensor.clone()),
@@ -1345,12 +1388,13 @@ async fn process_network_stream(
 
 /// Owns `accept_uni()` for a single publish connection and centralises
 /// inbound stream dispatch. For each accepted unidirectional stream
-/// it reads the stream-start message to determine the policy id, then
-/// binds the stream to the request it answers on this connection and
-/// hands it to that request's policy runner. Streams whose policy was
-/// deleted or replaced since the request, and streams beyond the number
-/// requested, are silently skipped — they are a normal consequence of a
-/// change that raced with an in-flight stream open.
+/// it reads the stream-start message to determine the policy id and the
+/// order of the request, then binds the stream to the request it answers
+/// on this connection and hands it to that request's policy runner.
+/// Streams whose policy was deleted or replaced since the request, and
+/// streams of an order that was not requested or has already arrived, are
+/// dropped — the former are a normal consequence of a change that raced
+/// with an in-flight stream open.
 async fn run_inbound_dispatcher(
     conn: Connection,
     connection_notify: Arc<Notify>,
@@ -1373,29 +1417,35 @@ async fn run_inbound_dispatcher(
             }
         };
 
-        let id = tokio::select! {
+        let start = tokio::select! {
             biased;
             () = coordinator.cancelled() => return,
             () = connection_lifecycle.token.cancelled() => return,
             result = receive_time_series_generator_stream_start_message(&mut recv) => match result {
-                Ok(id) => id,
+                Ok(start) => start,
                 Err(e) => {
-                    warn!("Failed to receive stream id value: {e}");
+                    warn!("Failed to receive stream start message: {e}");
                     connection_notify.notify_waiters();
                     return;
                 }
             }
         };
 
-        let Some(runner) = requests.answer(id) else {
+        let TimeSeriesGeneratorStreamStart {
+            policy_id: id,
+            order,
+        } = start;
+        let Some((index, runner)) = requests.answer(start) else {
             info!(
-                "Inbound stream for unknown, deleted or replaced policy {id}, or beyond \
-                 its sensors; dropping stream"
+                "Inbound stream {id}/{order} for an unknown, deleted or replaced policy, or \
+                 of an order not requested or already arrived; dropping stream"
             );
             let _ = recv.stop(VarInt::default());
             continue;
         };
-        if let Err(mpsc::error::SendError(mut recv)) = runner.send(recv) {
+        if let Err(mpsc::error::SendError(SensorStream { mut recv, .. })) =
+            runner.send(SensorStream { index, recv })
+        {
             info!("Inbound stream for policy {id} whose runner has stopped; dropping stream");
             let _ = recv.stop(VarInt::default());
         }
@@ -1489,21 +1539,24 @@ fn take_frame(
     }
 }
 
-/// Starts reading a stream bound to `policy`, whose frames the runner then
-/// takes from the end of `frames`.
+/// Starts reading the stream of the sensor at position `index` of `policy`,
+/// whose frames the runner then takes from the same position of `frames`.
 fn bind_stream(
-    recv: RecvStream,
+    SensorStream { index, recv }: SensorStream,
     readers: &mut JoinSet<()>,
-    frames: &mut Vec<Option<mpsc::Receiver<TimeSeriesGeneratorData>>>,
+    frames: &mut [Option<mpsc::Receiver<TimeSeriesGeneratorData>>],
     policy: &TimeSeriesGenerationPolicy,
 ) {
+    let Some(slot) = frames.get_mut(index) else {
+        return;
+    };
     let (frame_send, frame_recv) = mpsc::channel(1);
     readers.spawn(read_generator_frames(recv, frame_send));
-    frames.push(Some(frame_recv));
+    *slot = Some(frame_recv);
     info!(
         "Raw event {:?} stream {} of {} of policy {} has been connected",
         policy.raw_event_kind,
-        frames.len(),
+        index.saturating_add(1),
         policy.sensors.len(),
         policy.id,
     );
@@ -1531,7 +1584,7 @@ fn warn_if_stalled(windows: &WindowBuilder, id: u32, expected: usize) {
 /// It reacts to per-policy deletion (`policy_token`), to the Publish
 /// connection being replaced (`connection_token`) and to global cancellation,
 /// and follows changes of the policy's internal network from the next window
-/// boundary on.
+/// boundary on and changes of its site assignments from the next event on.
 ///
 /// Shutdown, deletion and a replaced connection stop every stream and drop the
 /// windows not yet closed without writing them: they are not complete, and the
@@ -1555,7 +1608,7 @@ fn warn_if_stalled(windows: &WindowBuilder, id: u32, expected: usize) {
 #[allow(clippy::too_many_lines)]
 async fn run_policy(
     state: StreamPolicy,
-    mut streams: mpsc::UnboundedReceiver<RecvStream>,
+    mut streams: mpsc::UnboundedReceiver<SensorStream>,
     sender: Sender<IngestFrame>,
     connection_token: CancellationToken,
     coordinator: CancellationCoordinator,
@@ -1567,6 +1620,7 @@ async fn run_policy(
         policy,
         token: policy_token,
         mut networks,
+        mut sites,
         ..
     } = state;
     let id = policy.id;
@@ -1582,9 +1636,10 @@ async fn run_policy(
     let expected = policy.sensors.len();
     let mut windows = WindowBuilder::try_new(&policy, run, expected)?;
     let mut readers = JoinSet::new();
-    // The frames of each opened stream, by stream index; `None` once ended.
+    // The frames of each stream, by the position of its sensor; `None` until
+    // it opens and once it ended.
     let mut frames: Vec<Option<mpsc::Receiver<TimeSeriesGeneratorData>>> =
-        Vec::with_capacity(expected);
+        std::iter::repeat_with(|| None).take(expected).collect();
 
     let result = async {
         let mut check = interval(close_timer.check_interval);
@@ -1595,7 +1650,9 @@ async fn run_policy(
         );
         stall.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut withdrawn = false;
+        let mut opened = 0;
         let mut networks_open = true;
+        let mut sites_open = true;
         let mut first = 0;
         loop {
             tokio::select! {
@@ -1636,13 +1693,26 @@ async fn run_policy(
                     info!(policy_id = id, "Policy {id} received a changed internal network");
                     windows.change_networks(changed);
                 }
-                recv = streams.recv(), if !withdrawn && frames.len() < expected => {
-                    let Some(recv) = recv else {
+                // Before the frames, so that changed sites apply to every
+                // event judged after they arrive.
+                changed = sites.changed(), if sites_open => {
+                    if changed.is_err() {
+                        // The policy was removed; its token stops the runner.
+                        sites_open = false;
+                        continue;
+                    }
+                    let changed = sites.borrow_and_update().clone();
+                    info!(policy_id = id, "Policy {id} received changed site assignments");
+                    windows.change_sites(changed);
+                }
+                stream = streams.recv(), if !withdrawn && opened < expected => {
+                    let Some(stream) = stream else {
                         withdrawn = true;
                         continue;
                     };
-                    if windows.open_stream().is_some() {
-                        bind_stream(recv, &mut readers, &mut frames, &policy);
+                    if windows.open_stream(stream.index) {
+                        opened += 1;
+                        bind_stream(stream, &mut readers, &mut frames, &policy);
                     }
                 }
                 (index, frame) = next_frame(&mut frames, &windows, first) => {
@@ -1654,7 +1724,7 @@ async fn run_policy(
                             }
                             windows.end_stream(index, &close_timer.pass_clock());
                             info!("A stream of policy {id} ended");
-                            if frames.len() == expected && frames.iter().all(Option::is_none) {
+                            if opened == expected && frames.iter().all(Option::is_none) {
                                 info!("Every stream of policy {id} ended");
                                 return Ok(());
                             }

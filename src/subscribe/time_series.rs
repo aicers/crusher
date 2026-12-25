@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::Event;
+use crate::policy::SiteAssignments;
 
 pub(super) const SECOND_TO_NANO: i64 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -247,7 +248,11 @@ enum Value {
 }
 
 /// Builds one policy's windows from the events of all of its generator
-/// streams, one per sensor, and decides when each window is closed.
+/// streams, one per sensor, and decides when each window is closed. The index
+/// of a stream is the position of its sensor in the policy's `sensors`.
+///
+/// Only events of the policy's site are counted. An event of another site
+/// still moves its stream past a window.
 ///
 /// All windows share one boundary grid. A window is due once every stream has
 /// passed it, either by event time or, after its replay end, by being quiet
@@ -320,8 +325,8 @@ pub(super) struct WindowBuilder {
 }
 
 impl WindowBuilder {
-    /// Creates a builder for `streams` generator streams of `policy`, all
-    /// requested from `run.start` (nanoseconds).
+    /// Creates a builder for `streams` generator streams of `policy`, one per
+    /// sensor, all requested from `run.start` (nanoseconds).
     ///
     /// # Errors
     ///
@@ -425,16 +430,26 @@ impl WindowBuilder {
         }
     }
 
-    /// Binds an inbound stream to the policy and returns its index, or `None`
-    /// if every stream of the policy has already opened.
-    pub(super) fn open_stream(&mut self) -> Option<usize> {
-        let (index, stream) = self
-            .streams
-            .iter_mut()
-            .enumerate()
-            .find(|(_, stream)| !stream.opened)?;
-        stream.opened = true;
-        Some(index)
+    /// Replaces the policy's site rows and site map together. They carry their
+    /// own effective times, so they apply to every event judged from now on,
+    /// also in the windows being built. What has been counted stays, and so
+    /// does the decision on an event a paused stream holds.
+    pub(super) fn change_sites(&mut self, sites: SiteAssignments) {
+        self.policy.site_rows = sites.rows;
+        self.policy.site_map = sites.map;
+    }
+
+    /// Opens stream `index`, which delivers the events of the policy's sensor
+    /// at that position. Returns `false`, changing nothing, if the policy has
+    /// no such stream or it has already opened.
+    pub(super) fn open_stream(&mut self, index: usize) -> bool {
+        match self.streams.get_mut(index) {
+            Some(stream) if !stream.opened => {
+                stream.opened = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Records that stream `index` received an event at `timestamp`
@@ -504,7 +519,8 @@ impl WindowBuilder {
     /// IP without a row there, its new row followed by the window's marker.
     ///
     /// The checks run in order. An event rejected by the policy's address
-    /// filter, or, for a grouped policy, whose group-side IP is not in the
+    /// filter or of another site than the policy's (see [`Self::in_site`]),
+    /// or, for a grouped policy, whose group-side IP is not in the
     /// internal network in effect for its window or whose counterpart is out
     /// of scope, is never counted. An event before the request start, or older
     /// than the earliest window other than one in the last closed window, is
@@ -530,7 +546,7 @@ impl WindowBuilder {
     ) -> Result<Option<IngestFrame>> {
         let time_secs = timestamp.div_euclid(SECOND_TO_NANO);
         let window_start = start_time(&self.policy, time_secs)?;
-        let Some(value) = self.counted_value(event, window_start) else {
+        let Some(value) = self.counted_value(index, timestamp, event, window_start) else {
             return Ok(None);
         };
         if timestamp < self.request_start {
@@ -587,10 +603,17 @@ impl WindowBuilder {
         Ok(None)
     }
 
-    /// Returns the value `event` is counted for in the window starting at
+    /// Returns the value `event`, received by stream `index` at `timestamp`
+    /// (nanoseconds), is counted for in the window starting at
     /// `window_start`, or `None` if the policy does not count it.
-    fn counted_value(&self, event: &Event, window_start: i64) -> Option<Value> {
-        if !self.accepts(event) {
+    fn counted_value(
+        &self,
+        index: usize,
+        timestamp: i64,
+        event: &Event,
+        window_start: i64,
+    ) -> Option<Value> {
+        if !self.accepts(event) || !self.in_site(index, timestamp, event) {
             return None;
         }
         let Some(side) = self.policy.group_by else {
@@ -835,6 +858,32 @@ impl WindowBuilder {
                 .policy
                 .dst_ip
                 .is_none_or(|dst_ip| event.resp_addr() == dst_ip)
+    }
+
+    /// Returns whether `event`, received by stream `index`, is of the policy's
+    /// site: the site of its capture channel and that of the policy, both at
+    /// `timestamp` (nanoseconds), are known and equal. A policy without site
+    /// rows takes the events of every site.
+    fn in_site(&self, index: usize, timestamp: i64, event: &Event) -> bool {
+        if self.policy.site_rows.is_empty() {
+            return true;
+        }
+        let Some(policy_site) = self.policy.site_at(timestamp) else {
+            return false;
+        };
+        let origin = event.origin();
+        self.policy
+            .sensors
+            .get(index)
+            .and_then(|sensor| {
+                self.policy.site_map.site_of(
+                    sensor,
+                    &origin.input_port,
+                    origin.channel_vlan,
+                    timestamp,
+                )
+            })
+            .is_some_and(|site| site == policy_site)
     }
 
     fn drop_event(&mut self) {
@@ -1092,9 +1141,11 @@ fn start_time(policy: &TimeSeriesGenerationPolicy, time_secs: i64) -> Result<i64
     clippy::float_cmp
 )]
 mod tests {
+    mod sites;
+
     use std::time::Duration;
 
-    use review_protocol::types::{ConnField, Measure, RawEventKind};
+    use review_protocol::types::{ConnField, Measure, RawEventKind, SiteMap};
     use time::{Date, Month};
 
     use super::*;
@@ -1126,6 +1177,8 @@ mod tests {
             sensors: vec!["test_node".to_string()],
             time_series_type: None,
             internal_networks: HostNetworkGroup::default(),
+            site_rows: Vec::new(),
+            site_map: SiteMap::default(),
         }
     }
 
@@ -2030,7 +2083,7 @@ mod tests {
     /// A builder for `policy` over one stream, which has opened.
     fn single(policy: &TimeSeriesGenerationPolicy, request_start: i64) -> Result<WindowBuilder> {
         let mut builder = WindowBuilder::try_new(policy, run_from(policy, request_start), 1)?;
-        builder.open_stream().expect("the stream opens");
+        assert!(builder.open_stream(0), "the stream opens");
         Ok(builder)
     }
 
@@ -2407,8 +2460,8 @@ mod tests {
     fn pair(policy: &TimeSeriesGenerationPolicy) -> WindowBuilder {
         let start = nanos(datetime_from_utc("2024/1/15 00:00:00"));
         let mut builder = WindowBuilder::try_new(policy, run_from(policy, start), 2).unwrap();
-        assert_eq!(builder.open_stream(), Some(0));
-        assert_eq!(builder.open_stream(), Some(1));
+        assert!(builder.open_stream(0));
+        assert!(builder.open_stream(1));
         builder
     }
 
@@ -2469,7 +2522,7 @@ mod tests {
         let origin = Instant::now();
         let mut builder = WindowBuilder::try_new(&policy, run_from(&policy, start), 2).unwrap();
         assert_eq!(builder.stall_counts(), (2, 0));
-        assert_eq!(builder.open_stream(), Some(0));
+        assert!(builder.open_stream(0));
         assert_eq!(builder.stall_counts(), (1, 1));
 
         add_on(&mut builder, 0, "2024/1/15 00:05:00");
@@ -2481,8 +2534,9 @@ mod tests {
         assert!(builder.close_rows(&far).is_empty());
 
         // The late stream opens and replays: its events of 00:00 count there.
-        assert_eq!(builder.open_stream(), Some(1));
-        assert_eq!(builder.open_stream(), None, "only two streams bind");
+        assert!(builder.open_stream(1));
+        assert!(!builder.open_stream(1), "a stream opens once");
+        assert!(!builder.open_stream(2), "only two streams bind");
         assert_eq!(builder.stall_counts(), (0, 1));
         assert!(add_on(&mut builder, 1, "2024/1/15 00:30:00").is_empty());
         let written = add_on(&mut builder, 1, "2024/1/15 01:16:00");
@@ -3035,7 +3089,7 @@ mod tests {
         ] {
             assert_eq!(
                 builder
-                    .counted_value(&conn_between(ip, EXTERNAL), 0)
+                    .counted_value(0, 0, &conn_between(ip, EXTERNAL), 0)
                     .is_some(),
                 expected,
                 "{ip}"
@@ -3095,7 +3149,7 @@ mod tests {
         for (side, scope, expected) in cases {
             let builder = single(&grouped(side, scope, internal.clone()), 0).unwrap();
             for ((name, event), expected) in events.iter().zip(expected) {
-                let counted = match builder.counted_value(event, 0) {
+                let counted = match builder.counted_value(0, 0, event, 0) {
                     Some(Value::Ip(ip)) => Some(ip),
                     Some(Value::Policy) => panic!("a grouped policy counts IPs"),
                     None => None,
@@ -4098,7 +4152,7 @@ mod tests {
                 generation: Some(generation),
             };
             let mut builder = WindowBuilder::try_new(&policy, run, 1).unwrap();
-            builder.open_stream().unwrap();
+            assert!(builder.open_stream(0));
             for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3"] {
                 from_ip(&mut builder, "2024/1/15 00:05:00", ip);
             }
@@ -4163,7 +4217,7 @@ mod tests {
         let policy = by_source(&["10.0.0.1"]);
         let builder_for = |run: RunStart| {
             let mut builder = WindowBuilder::try_new(&policy, run, 1).unwrap();
-            builder.open_stream().unwrap();
+            assert!(builder.open_stream(0));
             builder
         };
 
@@ -4223,7 +4277,7 @@ mod tests {
             ..run
         };
         let mut builder = WindowBuilder::try_new(&ungrouped, run, 1).unwrap();
-        builder.open_stream().unwrap();
+        assert!(builder.open_stream(0));
         add_at(&mut builder, "2024/1/15 00:05:00");
         let written = add_at(&mut builder, "2024/1/15 01:20:00");
         assert_eq!(

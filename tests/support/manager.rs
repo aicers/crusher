@@ -10,6 +10,10 @@ use review_protocol::{
     },
 };
 
+/// The protocol version of the review-protocol release crusher is built with,
+/// which its connector announces. The crate does not export it.
+pub(crate) const PROTOCOL_VERSION: &str = "0.68.0";
+
 /// Binds a fake Manager with the legacy frame budgets and current protocol.
 ///
 /// # Panics
@@ -21,8 +25,7 @@ pub(crate) fn listener(tls: Arc<rustls::ServerConfig>, address: SocketAddr) -> S
         ServerListenerOptions {
             transport: ServerTransportOptions::default(),
             session: SessionOptions::legacy_compatible(),
-            protocol: ProtocolWindow::new(">=0", review_protocol::PROTOCOL_VERSION)
-                .expect("valid test protocol window"),
+            protocol: ProtocolWindow::new(">=0").expect("valid test protocol window"),
             handshake_timeout: Duration::from_secs(5),
         },
     )
@@ -43,7 +46,7 @@ pub(crate) async fn accept(
     let claims = session.agent_claims();
     assert_eq!(claims.agent_name, "crusher");
     assert_eq!(claims.agent_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(claims.protocol_version, review_protocol::PROTOCOL_VERSION);
+    assert_eq!(claims.protocol_version, PROTOCOL_VERSION);
     assert!(claims.capabilities.is_empty());
     assert!(claims.active_trust_epoch.is_none());
     assert!(claims.manifest_formats.is_none());

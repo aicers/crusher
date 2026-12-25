@@ -33,7 +33,7 @@ use rcgen::{
 use review_protocol::request::Handler;
 use review_protocol::types::{
     ConnField, CounterpartScope, GroupByUnit, HostNetworkGroup, Measure,
-    RawEventKind as PolicyRawEventKind, TimeSeriesGenerationPolicy,
+    RawEventKind as PolicyRawEventKind, SiteMap, TimeSeriesGenerationPolicy,
 };
 use rustls::{pki_types::CertificateDer, server::WebPkiClientVerifier};
 use serial_test::serial;
@@ -545,12 +545,12 @@ async fn handle_publish_connection(
     connection.closed().await;
 }
 
-/// Opens a generator stream for `policy_id_bytes` and sends an event of
+/// Opens a generator stream with `start_message` and sends an event of
 /// `record_bytes` at each of `timestamps`, spaced by `repeat_delay`, then the
 /// replay-end frame, as Giganto does for a replay of stored events.
 async fn open_and_emit_stream(
     connection: &Connection,
-    policy_id_bytes: &[u8],
+    start_message: &[u8],
     record_bytes: &[u8],
     timestamps: &[i64],
     repeat_delay: Duration,
@@ -559,7 +559,7 @@ async fn open_and_emit_stream(
     let Ok(mut uni) = connection.open_uni().await else {
         return;
     };
-    let _ = send_raw(&mut uni, policy_id_bytes).await;
+    let _ = send_raw(&mut uni, start_message).await;
     for (idx, ts) in timestamps.iter().enumerate() {
         let _ = send_bytes(&mut uni, &ts.to_le_bytes()).await;
         let _ = send_raw(&mut uni, record_bytes).await;
@@ -651,7 +651,7 @@ async fn handle_stale_id_publish(
             }
             _ => continue,
         };
-        let stale = stale_id.to_string();
+        let stale = format!("{stale_id}/0");
         // First open a uni stream announcing the stale id; the
         // dispatcher must drop it without breaking the connection.
         open_and_emit_stream(
@@ -1018,6 +1018,8 @@ fn new_policy(id: u32) -> TimeSeriesGenerationPolicy {
         sensors: vec!["cluml".to_string()],
         time_series_type: None,
         internal_networks: HostNetworkGroup::default(),
+        site_rows: Vec::new(),
+        site_map: SiteMap::default(),
     }
 }
 
@@ -4364,7 +4366,7 @@ async fn wait_for_ingest_channel(policy_id: u32, should_exist: bool) -> Result<(
     .map_err(|_| ())
 }
 
-/// Test: Inbound streams must be dispatched by the policy id read off
+/// Test: Inbound streams must be dispatched by the start message read off
 /// the wire, not by the order in which the requests went out. Here the
 /// publish server collects both stream requests and then opens uni
 /// streams in REVERSE order; both policies must still receive the
@@ -4949,7 +4951,7 @@ mod policy_lifecycle {
                 .unwrap();
 
             let probe = PublishProbe::start(handle.clone(), coordinator.clone());
-            assert_eq!(probe.next().await.1.id, "7");
+            assert_eq!(probe.next().await.1.id, "7/0");
             probe.assert_no_additional_requests().await;
             assert!(!read_time_data_map(&path).contains_key("42"));
             probe.finish(&coordinator).await;
@@ -4972,14 +4974,14 @@ mod policy_lifecycle {
                 .time_series_generation_policy_list(&[new_policy(42)])
                 .await
                 .unwrap();
-            assert_eq!(probe.next().await.1.id, "42");
+            assert_eq!(probe.next().await.1.id, "42/0");
             // The peer still has not opened the inbound stream for 42. Updating the
             // full snapshot with another policy must not send a second request for 42.
             review
                 .time_series_generation_policy_list(&[new_policy(42), new_policy(7)])
                 .await
                 .unwrap();
-            assert_eq!(probe.next().await.1.id, "7");
+            assert_eq!(probe.next().await.1.id, "7/0");
             probe.assert_no_additional_requests().await;
             probe.finish(&coordinator).await;
             drop(review);
@@ -5024,9 +5026,37 @@ mod policy_lifecycle {
             let probe = PublishProbe::start(handle.clone(), coordinator.clone());
             let (_, record_type, request) = probe.next_with_record().await;
             assert_eq!(record_type, RequestStreamRecord::Dns);
-            assert_eq!(request.id, "7");
+            assert_eq!(request.id, "7/0");
             assert_eq!(request.sensor.as_deref(), Some("cluml"));
             assert_eq!(request.start, 0);
+            probe.assert_no_additional_requests().await;
+            probe.finish(&coordinator).await;
+            drop(review);
+            drop(handle);
+            join_test_task("policy actor", actor).await.unwrap();
+        })
+        .await;
+    }
+
+    /// The ID of each request names the policy and the position of the sensor.
+    #[tokio::test]
+    async fn requests_of_a_policy_are_numbered_by_the_order_of_its_sensors() {
+        run_test(async {
+            let coordinator = CancellationCoordinator::new();
+            let (mut review, actor, _, _dir, handle) =
+                setup_request_client(None, &coordinator).await;
+            let mut policy = new_policy(7);
+            policy.sensors = vec!["s2".to_string(), "s1".to_string()];
+            review
+                .time_series_generation_policy_list(&[policy])
+                .await
+                .unwrap();
+            let probe = PublishProbe::start(handle.clone(), coordinator.clone());
+            for (id, sensor) in [("7/0", "s2"), ("7/1", "s1")] {
+                let (_, request) = probe.next().await;
+                assert_eq!(request.id, id);
+                assert_eq!(request.sensor.as_deref(), Some(sensor));
+            }
             probe.assert_no_additional_requests().await;
             probe.finish(&coordinator).await;
             drop(review);
@@ -5060,7 +5090,7 @@ mod policy_lifecycle {
             connection.close(0u32.into(), b"simulate Giganto connection loss");
             // No policy-change notification is emitted after disconnect.
             let (_, resumed) = probe.next().await;
-            assert_eq!(resumed.id, "42");
+            assert_eq!(resumed.id, "42/0");
             // The resume starts at the saved window itself, to write it again.
             assert_eq!(resumed.start, 123);
             assert_eq!(resumed.src_ip, policy.src_ip);
@@ -5103,7 +5133,7 @@ mod policy_lifecycle {
                 .time_series_generation_policy_list(&[new_policy(7)])
                 .await
                 .unwrap();
-            assert_eq!(probe.next().await.1.id, "7");
+            assert_eq!(probe.next().await.1.id, "7/0");
             probe.finish(&coordinator).await;
             drop(review);
             drop(handle);
@@ -5150,13 +5180,16 @@ mod policy_lifecycle {
                 receive_time_series_generator_stream_start_message(&mut recv)
                     .await
                     .unwrap(),
-                42
+                TimeSeriesGeneratorStreamStart {
+                    policy_id: 42,
+                    order: 0
+                }
             );
             let policy_token = state.token.clone();
             let connection_token = CancellationToken::new();
             let (sender, receiver) = async_channel::unbounded();
             let (stream_send, stream_recv) = mpsc::unbounded_channel();
-            stream_send.send(recv).unwrap();
+            stream_send.send(SensorStream { index: 0, recv }).unwrap();
             let worker = coordinator.tracker().spawn(run_policy(
                 state,
                 stream_recv,
@@ -5234,7 +5267,10 @@ mod policy_lifecycle {
                 receive_time_series_generator_stream_start_message(&mut recv)
                     .await
                     .unwrap(),
-                42
+                TimeSeriesGeneratorStreamStart {
+                    policy_id: 42,
+                    order: 0
+                }
             );
             let policy_token = state.token.clone();
             let connection_token = CancellationToken::new();
@@ -5244,7 +5280,7 @@ mod policy_lifecycle {
             reconnect.as_mut().enable();
             let (sender, receiver) = async_channel::unbounded();
             let (stream_send, stream_recv) = mpsc::unbounded_channel();
-            stream_send.send(recv).unwrap();
+            stream_send.send(SensorStream { index: 0, recv }).unwrap();
             let worker = coordinator.tracker().spawn(run_policy(
                 state,
                 stream_recv,
