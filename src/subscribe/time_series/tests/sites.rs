@@ -54,6 +54,7 @@ fn site_map(default_site: Option<&str>, sensors: Vec<SensorSites>) -> SiteMap {
         default_site: default_site.map(str::to_string),
         sensors,
         policies: Vec::new(),
+        closed_periods: Vec::new(),
     }
 }
 

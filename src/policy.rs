@@ -54,9 +54,10 @@ enum PolicyCommand {
     },
 }
 
-/// What tells a policy which records are of its site: its own site over time
-/// and the site map of its sensors. Both come with one policy message and
-/// replace the earlier ones together.
+/// What tells a policy which records to count: its own site over time and the
+/// site map of its sensors, which also lists the closed periods, the times in
+/// which a sensor did not belong to the policy's customer. All of it comes with
+/// one policy message and replaces the earlier assignments together.
 #[derive(Clone, Debug)]
 pub(crate) struct SiteAssignments {
     pub(crate) rows: Vec<PolicySiteRow>,
@@ -548,8 +549,9 @@ fn skip_reason(policy: &TimeSeriesGenerationPolicy) -> Option<String> {
 }
 
 /// Compares every field of the generation spec, which shapes a policy's
-/// series. `internal_networks`, `site_rows` and `site_map` are not part of the
-/// spec, so a change to them alone keeps the running policy and its checkpoint.
+/// series. `internal_networks`, `site_rows` and `site_map`, with its closed
+/// periods, are not part of the spec, so a change to them alone keeps the
+/// running policy and its checkpoint.
 fn same_content(a: &TimeSeriesGenerationPolicy, b: &TimeSeriesGenerationPolicy) -> bool {
     a.raw_event_kind == b.raw_event_kind
         && a.measure == b.measure
@@ -594,7 +596,7 @@ mod tests {
 
     use review_protocol::types::{
         ConnField, EndpointRole, GroupByUnit, HostNetworkGroup, Measure, RawEventKind,
-        TimeSeriesTypeRef,
+        SensorClosedPeriod, TimeSeriesTypeRef,
     };
     use tempfile::TempDir;
     use tokio::time::timeout;
@@ -1103,13 +1105,14 @@ mod tests {
         .await;
     }
 
-    /// A change of only the site rows or only the site map keeps the running
-    /// policy, its checkpoint and its write generation. The runner receives
-    /// rows and map together, a view taken afterwards starts with them, and a
-    /// resend of the same ones is no change.
+    /// A change of only the site rows, only the assignments of the site map or
+    /// only its closed periods keeps the running policy, its checkpoint and its
+    /// write generation. The runner receives rows and map together, a view
+    /// taken afterwards starts with them, and a resend of the same ones is no
+    /// change.
     #[tokio::test]
     async fn site_change_keeps_the_policy_and_reaches_the_runner_and_later_requests() {
-        const CHANGES: [Change; 2] = [
+        const CHANGES: [Change; 3] = [
             ("rows", |p| {
                 p.site_rows = vec![PolicySiteRow {
                     from: i64::MIN,
@@ -1117,6 +1120,13 @@ mod tests {
                 }];
             }),
             ("map", |p| p.site_map.default_site = Some("a".into())),
+            ("closed periods", |p| {
+                p.site_map.closed_periods = vec![SensorClosedPeriod {
+                    sensor: p.sensors[0].clone(),
+                    start: i64::MIN,
+                    end: 100,
+                }];
+            }),
         ];
         run_test(async {
             for (what, change) in CHANGES {

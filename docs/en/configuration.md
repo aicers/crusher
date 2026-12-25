@@ -44,11 +44,13 @@ it is refused.
 - If the file does not exist, it is created empty, and every policy starts
   from the beginning.
 - Crusher updates `timestamp` as windows are acknowledged and `generation` at
-  each stream request of a grouped policy.
-- Deleting a policy, or changing anything in it but its internal network and
-  its sites, which restarts it without its checkpoint, removes its `timestamp`.
-  A change to the internal network or the sites alone keeps the running policy
-  and its `timestamp`.
+  each stream request of a grouped policy. Windows in which all sensors of a
+  policy belonged to other customers throughout are not written, so `timestamp`
+  stays at the last written window while only such windows pass.
+- Deleting a policy, or changing anything in it but its internal network, its
+  sites and the times in which its sensors belonged to other customers, which
+  restarts it without its checkpoint, removes its `timestamp`. A change to these
+  alone keeps the running policy and its `timestamp`.
   The `generation` is kept in every case, so that a policy created again with
   the same ID still gets a greater generation.
 - Only Crusher writes the file: do not edit it by hand. A file not in this

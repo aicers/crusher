@@ -86,16 +86,21 @@ every sensor of the policy has passed the window's end:
 - An ungrouped policy never writes a window without events: a reader sees a
   gap, not a row of zeros. A grouped policy writes a marker for such a window
   instead (see [Window Markers and Write
-  Generations](#window-markers-and-write-generations)).
+  Generations](#window-markers-and-write-generations)), unless all sensors of
+  the policy belonged to other customers throughout it (see [Sensors That
+  Changed Customers](#sensors-that-changed-customers)).
 - A window still in progress is not written. When Crusher stops, reconnects,
   or a policy stops, the window in progress is discarded; when the policy runs
   again, Crusher rebuilds it from the events the Data Store holds and writes
   the last written window once more. If a sensor's stream ends on its own, the
   policy's windows are not written until Crusher reconnects or restarts.
 - A new policy is built over all events the Data Store holds. It counts those
-  that were of its site at their own time (see [Sites](#sites)).
-- A policy's source and destination address filters and its site apply to live
-  and stored events alike.
+  that were of its site at their own time (see [Sites](#sites)), but none from a
+  time in which their sensor belonged to another customer (see [Sensors That
+  Changed Customers](#sensors-that-changed-customers)).
+- A policy's source and destination address filters, its site and the times in
+  which its sensors belonged to other customers apply to live and stored events
+  alike.
 
 Crusher adds up the events of a policy's site from every sensor of the policy
 and cannot tell whether two sensors saw the same communication. When assigning
@@ -140,6 +145,40 @@ A policy has one site and counts only the events of that site:
 - If the Manager gives a policy no site, the policy counts the events of every
   site.
 
+## Sensors That Changed Customers
+
+A sensor can move from one customer to another, and its old events stay in the
+Data Store. The Manager tells Crusher the times in which a sensor of a policy
+belonged to someone other than the policy's customer, and the policy leaves
+them out:
+
+- An event from such a time does not count. An event lasts from the start of its
+  session to its own time, and does not count if any part of that lies in such a
+  time. A session that was open when the sensor moved, away or back, therefore
+  does not count either. This holds for live and stored events, and also for a
+  policy without a site.
+- Such an event is treated like one the address filters reject: it writes no
+  series, takes no place among the 10,000 IPs of a grouped policy, and is not
+  reported as dropped, but it still moves its stream past a window. Unlike a
+  rejected event, it is not the first event of a policy: the markers of a new
+  grouped policy, and its warnings about an empty internal network, start at the
+  window of the first event that is not from such a time.
+- A window in which all sensors of the policy belonged to others throughout has
+  no rows and no marker, and a grouped policy logs no warning about an empty
+  internal network for it. A reader sees a gap, not a complete window in which
+  nothing happened. The windows after it are written as usual. While only such
+  windows pass, the policy's resume position stays at the last written window.
+- If any sensor of the policy belonged to its customer for any part of a window,
+  the window is written as usual. The window in which a sensor moved thus holds
+  only what the customer's own time contributed, and a grouped policy writes
+  `[0, generation]` for it if that is nothing.
+- A change of these times alone does not restart the policy or discard its
+  resume position. The new times apply to every event Crusher reads after it
+  receives them. What was counted before stays: events read after a sensor moved
+  but before Crusher learned of it are counted. Whether a window is left out is
+  decided when it is due to be written, even if events were counted in it
+  before. Rows and markers written earlier are not removed.
+
 ## Per-IP Series
 
 A policy grouped by source or destination writes one series per IP of the
@@ -180,7 +219,9 @@ of its IPs follow the rules above together:
 - A grouped policy whose internal network is empty counts no events. Crusher
   logs a warning with the policy ID for each of its windows that is due while
   the network is empty, from the window of the first event the policy receives
-  on. The policy keeps running.
+  on. Events and windows from times in which the sensors belonged to other
+  customers are left out here (see [Sensors That Changed
+  Customers](#sensors-that-changed-customers)). The policy keeps running.
 - A grouped policy keeps a series for at most 10,000 IPs at a time. The IPs
   are taken in the order their events arrive and are kept for as long as the
   policy runs, however quiet. Events of further IPs are not counted. When a
@@ -236,11 +277,17 @@ An ungrouped policy writes no marker and no generation.
   at least 900 seconds past its end. On a quiet source, it is thus written about
   15 minutes after its end, with no further event. Windows close in time order.
   A new policy writes no marker for the windows before the one of the first
-  event it receives.
+  event it receives that is not from a time in which its sensor belonged to
+  another customer.
+- A window in which all sensors of the policy belonged to other customers
+  throughout gets neither IP rows nor a marker (see [Sensors That Changed
+  Customers](#sensors-that-changed-customers)).
 - When Crusher requests the policy's streams again, it rewrites the window
   where the policy resumes and every later one with the new generation: the
-  IP rows first, then the new marker. An IP the new run no longer counts
-  there, for example after a change to the internal network, gets no new row.
+  IP rows first, then the new marker. It writes nothing for a window in which
+  all sensors of the policy belonged to other customers throughout, also if the
+  policy resumes there. An IP the new run no longer counts in a window, for
+  example after a change to the internal network, gets no new row there.
   Its earlier row stays in the Data Store with its earlier generation, which
   the new marker excludes. A window that now has no IP rows gets
   `[0, generation]`.
