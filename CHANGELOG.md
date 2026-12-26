@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0](https://github.com/aicers/crusher/compare/0.16.0...0.17.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] count time series by customer network ([#487](https://github.com/aicers/crusher/pull/487))
+
 ## [0.16.0](https://github.com/aicers/crusher/compare/0.15.0...0.16.0) - 2026-12-25
 
 ### Added
