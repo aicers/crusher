@@ -17,6 +17,7 @@ use review_protocol::types::{
     ConnField, EndpointRole, GroupByUnit, HostNetworkGroup, Measure, PolicyNetwork,
     TimeSeriesGenerationPolicy,
 };
+use rstest::rstest;
 use serial_test::serial;
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -362,9 +363,10 @@ impl LogCapture {
 /// the id `<policy id>/<order>`. The events of both streams add into the same
 /// window and slot, a stream of an order that was not requested is dropped, and
 /// the window closes only once both streams have passed its end plus the grace.
+#[rstest]
 #[serial]
 #[tokio::test]
-async fn two_sensor_policy_adds_both_streams_into_one_window() {
+async fn two_sensor_policy_adds_both_streams_into_one_window(#[values(false, true)] reverse: bool) {
     let bundle = Bundle::start(bundle_policy(), None, event_time_only()).await;
     let (connection, requests) = bundle.requests(2).await;
     let sensors: Vec<Option<&str>> = requests
@@ -378,8 +380,9 @@ async fn two_sensor_policy_adds_both_streams_into_one_window() {
         assert_eq!(request.start, 0, "both start at the policy's checkpoint");
     }
 
-    let mut first = GigantoStream::open(&connection, 0).await;
-    let mut second = GigantoStream::open(&connection, 1).await;
+    let order = if reverse { [1, 0] } else { [0, 1] };
+    let mut first = GigantoStream::open(&connection, order[0]).await;
+    let mut second = GigantoStream::open(&connection, order[1]).await;
     let mut third = GigantoStream::open(&connection, 2).await;
     first.event(BASE_TS_NANOS).await;
     first.event(BASE_TS_NANOS + 1).await;

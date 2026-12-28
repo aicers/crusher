@@ -908,7 +908,7 @@ impl Refusal {
         match self {
             Self::Version => {
                 let connection = connection.expect("the QUIC handshake completes");
-                let refused = server_handshake(&connection, "=0.0.1").await;
+                let refused = server_handshake(&connection, ">=0.45.0, <0.46.0").await;
                 assert!(matches!(
                     refused,
                     Err(HandshakeError::IncompatibleProtocol(_))

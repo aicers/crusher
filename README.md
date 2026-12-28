@@ -6,7 +6,7 @@ Crusher generates statistics from raw events.
 
 - The first REview that accepts protocol 0.74.0, or a later one. Install it
   before Crusher: an earlier REview refuses the connection.
-- Giganto 0.42.0 or higher
+- Giganto 0.46.x (0.46.0 or higher within this minor version)
 
 ## Usage
 

@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use giganto_client::ingest::network::{
-    CaptureOrigin, DnsRecordData, DnsResourceRecord, FtpCommand,
+    CaptureOrigin, DnsRecordData, DnsResourceRecord, FtpCommand, FtpLogin,
 };
 use review_protocol::types::{
     ChannelSite, ConnField, Measure, PolicySiteRow, RawEventKind as PolicyRawEventKind,
@@ -49,7 +49,7 @@ const ORIG: &str = "10.1.2.3";
 const RESP: &str = "172.16.5.6";
 const SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// What a test record carries in the fields that giganto-client 0.39.0 added.
+/// What a test record carries in fields added through giganto-client 0.44.0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum NewFields {
     Empty,
@@ -188,6 +188,7 @@ fn network_record(
             accept_language: String::new(),
             pragma: String::new(),
             file_sha256: new.or_empty(vec![SHA256.into()]),
+            omitted_files: new.or_empty(2),
         }),
         PolicyRawEventKind::Rdp => record!(Rdp, orig, resp, origin, { cookie: "c".into() }),
         PolicyRawEventKind::Smtp => record!(Smtp, orig, resp, origin, {
@@ -241,8 +242,21 @@ fn network_record(
         PolicyRawEventKind::DceRpc => record!(DceRpc, orig, resp, origin, {
             context: Vec::new(),
             request: vec!["r".into()],
+            omitted_contexts: new.or_empty(2),
+            omitted_requests: new.or_empty(3),
+            pipe: new.or_empty("srvsvc".into()),
+            session_id: new.or_empty(4),
+            fid: new.or_empty([1; 16]),
+            server_guid: new.or_empty([2; 16]),
         }),
         PolicyRawEventKind::Ftp => record!(Ftp, orig, resp, origin, {
+            part: new.or_empty(1),
+            logins: new.or_empty(vec![FtpLogin {
+                time: 1,
+                user: "u".into(),
+                reply_code: "230".into(),
+            }]),
+            omitted_logins: new.or_empty(2),
             user: "u".into(),
             password: String::new(),
             commands: vec![FtpCommand {
@@ -268,6 +282,7 @@ fn network_record(
             connack_reason: 0,
             subscribe: Vec::new(),
             suback_reason: Vec::new(),
+            omitted_subscriptions: new.or_empty(2),
         }),
         PolicyRawEventKind::Ldap => record!(Ldap, orig, resp, origin, {
             message_id: 1,
@@ -278,6 +293,7 @@ fn network_record(
             object: Vec::new(),
             argument: Vec::new(),
             times: new.or_empty(vec![1]),
+            omitted_operations: new.or_empty(2),
         }),
         PolicyRawEventKind::Tls => record!(Tls, orig, resp, origin, {
             server_name: "example.com".into(),
@@ -332,8 +348,15 @@ fn network_record(
             continued: new.or_empty(true),
             previous_session_id: new.or_empty(3),
             server_guid: new.or_empty([2; 16]),
+            min_write_offset: new.or_empty(10),
+            set_file_size: new.or_empty(20),
+            rename_replaces: new.or_empty(true),
+            create_options: new.or_empty(1),
+            file_attributes: new.or_empty(2),
+            server_flags: new.or_empty(3),
         }),
         PolicyRawEventKind::Nfs => record!(Nfs, orig, resp, origin, {
+            part: new.or_empty(1),
             read_files: vec!["r".into()],
             write_files: Vec::new(),
         }),
@@ -576,8 +599,8 @@ const UNSUBSCRIBED_STREAM_KINDS: [RequestStreamRecord; 9] = [
 ];
 
 /// Stream kinds of the records a host reports, in the order of their numbers,
-/// 40 to 64.
-const HOST_RECORD_STREAM_KINDS: [RequestStreamRecord; 25] = [
+/// 40 to 64, then 66 to 70 (65 is Ndp).
+const HOST_RECORD_STREAM_KINDS: [RequestStreamRecord; 30] = [
     RequestStreamRecord::ProcessCreate,
     RequestStreamRecord::FileCreateTime,
     RequestStreamRecord::NetworkConnect,
@@ -603,6 +626,11 @@ const HOST_RECORD_STREAM_KINDS: [RequestStreamRecord; 25] = [
     RequestStreamRecord::Auditd,
     RequestStreamRecord::Amsi,
     RequestStreamRecord::EndpointVerdict,
+    RequestStreamRecord::MacosProcessExec,
+    RequestStreamRecord::MacosProcessExit,
+    RequestStreamRecord::MacosFile,
+    RequestStreamRecord::MacosNetwork,
+    RequestStreamRecord::MacosEvent,
 ];
 
 #[test]
@@ -626,7 +654,7 @@ fn host_record_stream_kinds_are_rejected_without_decoding() {
         HOST_RECORD_STREAM_KINDS
             .into_iter()
             .map(u32::from)
-            .eq(40..=64)
+            .eq((40..=64).chain(66..=70))
     );
     // Empty input, for the same reason as above.
     for record in HOST_RECORD_STREAM_KINDS {
