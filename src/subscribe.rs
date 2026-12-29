@@ -58,7 +58,7 @@ use crate::cancellation::SHUTDOWN_TIMEOUT as SHUTDOWN_DRAIN_TIMEOUT;
 use crate::client::{self, Certs, KEEP_ALIVE_INTERVAL, PEER_LOSS_TIMEOUT, SERVER_RETRY_INTERVAL};
 use crate::policy::{PolicyHandle, StreamPolicy};
 
-pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.42.0";
+pub(crate) const REQUIRED_GIGANTO_VERSION: &str = "0.46.0";
 const TIME_SERIES_CHANNEL_SIZE: usize = 1;
 const FORCED_DRAIN_GRACE: Duration = Duration::from_secs(1);
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -522,7 +522,12 @@ impl Event {
             | RequestStreamRecord::Journald
             | RequestStreamRecord::Auditd
             | RequestStreamRecord::Amsi
-            | RequestStreamRecord::EndpointVerdict => {
+            | RequestStreamRecord::EndpointVerdict
+            | RequestStreamRecord::MacosProcessExec
+            | RequestStreamRecord::MacosProcessExit
+            | RequestStreamRecord::MacosFile
+            | RequestStreamRecord::MacosNetwork
+            | RequestStreamRecord::MacosEvent => {
                 bail!("{record:?} is not a network raw event kind")
             }
             RequestStreamRecord::Arp
