@@ -340,6 +340,16 @@ enum Event {
 }
 
 impl Event {
+    /// Returns whether the record is a later part of an FTP or NFS connection.
+    #[must_use]
+    fn is_later_part(&self) -> bool {
+        match self {
+            Self::Ftp(event) => event.part > 1,
+            Self::Nfs(event) => event.part > 1,
+            _ => false,
+        }
+    }
+
     fn orig_addr(&self) -> IpAddr {
         match self {
             Self::Bootp(evt) => evt.orig_addr,

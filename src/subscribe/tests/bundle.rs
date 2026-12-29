@@ -4,6 +4,7 @@
 //! stored events, its replay-end frame and its realtime events, when the test
 //! needs them.
 
+mod multipart;
 mod sites;
 
 use std::collections::VecDeque;

@@ -542,8 +542,9 @@ impl WindowBuilder {
     /// in the last closed window: the corrected rows, for a grouped policy
     /// followed by the window's marker if one of them is new there.
     ///
-    /// The checks run in order. An event rejected by the policy's address
-    /// filter, closed (see [`Self::is_closed`]) or of another site than the
+    /// The checks run in order. A later part of an FTP or NFS connection, or
+    /// an event rejected by the policy's address filter, closed (see
+    /// [`Self::is_closed`]) or of another site than the
     /// policy's (see [`Self::in_site`]), or, for a grouped policy, whose
     /// group-side IP is not in the internal network in effect for its window,
     /// or for a policy grouped by customer network in none of them, or whose
@@ -641,7 +642,8 @@ impl WindowBuilder {
         event: &Event,
         window_start: i64,
     ) -> Option<Value> {
-        if !self.accepts(event)
+        if event.is_later_part()
+            || !self.accepts(event)
             || self.is_closed(index, event.start_time(), timestamp)
             || !self.in_site(index, timestamp, event)
         {
@@ -1236,6 +1238,7 @@ fn start_time(policy: &TimeSeriesGenerationPolicy, time_secs: i64) -> Result<i64
 )]
 mod tests {
     mod closed;
+    mod multipart;
     mod owned_networks;
     mod sites;
 
