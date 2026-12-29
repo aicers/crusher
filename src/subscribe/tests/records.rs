@@ -369,8 +369,14 @@ fn network_record(
             continued: new.or_empty(true),
             previous_session_id: new.or_empty(3),
             server_guid: new.or_empty([2; 16]),
-            min_write_offset: new.or_empty(10),
-            set_file_size: new.or_empty(20),
+            min_write_offset: match new {
+                NewFields::Empty => u64::MAX,
+                NewFields::Filled => 10,
+            },
+            set_file_size: match new {
+                NewFields::Empty => u64::MAX,
+                NewFields::Filled => 20,
+            },
             rename_replaces: new.or_empty(true),
             create_options: new.or_empty(1),
             file_attributes: new.or_empty(2),
@@ -520,6 +526,7 @@ fn record_of_each_network_kind_decodes_with_its_addresses_and_origin() {
                 .unwrap_or_else(|e| panic!("{kind:?} ({new:?}) decodes: {e:#}"));
             assert_eq!(event.orig_addr(), orig, "{kind:?} ({new:?})");
             assert_eq!(event.resp_addr(), resp, "{kind:?} ({new:?})");
+            assert_eq!(event.start_time(), 1, "{kind:?} ({new:?})");
             assert_eq!(
                 *event.origin(),
                 new.or_empty(capture_origin()),
@@ -778,6 +785,98 @@ fn count_adds_one_per_raw_event_of_every_network_kind() {
             let series = closed_window(&hourly_policy(kind, Measure::Count), &events);
             assert_eq!(series, [3.0, 0.0, 0.0, 0.0], "{kind:?} ({new:?})");
         }
+    }
+}
+
+#[test]
+fn smb_records_of_one_file_each_count_regardless_of_metadata_and_flags() {
+    for new in NewFields::ALL {
+        let bytes = network_record(
+            PolicyRawEventKind::Smb,
+            ORIG.parse().unwrap(),
+            RESP.parse().unwrap(),
+            new,
+        )
+        .unwrap();
+        let mut smb: Smb = bincode::deserialize(&bytes).unwrap();
+        smb.fid = [7; 16];
+        smb.origin = capture_origin();
+        let mut events = Vec::new();
+        for (continued, encrypted) in [(false, false), (true, false), (true, true), (false, true)] {
+            smb.continued = continued;
+            smb.encrypted = encrypted;
+            let bytes = bincode::serialize(&smb).unwrap();
+            let Event::Smb(decoded) = Event::try_new(RequestStreamRecord::Smb, &bytes).unwrap()
+            else {
+                panic!("an SMB stream decodes as SMB");
+            };
+            assert_eq!(decoded, smb);
+            assert_eq!(
+                (decoded.min_write_offset, decoded.set_file_size),
+                match new {
+                    NewFields::Empty => (u64::MAX, u64::MAX),
+                    NewFields::Filled => (10, 20),
+                }
+            );
+            assert_eq!(decoded.rename_replaces, new.or_empty(true));
+            assert_eq!(
+                (
+                    decoded.create_options,
+                    decoded.file_attributes,
+                    decoded.server_flags
+                ),
+                (new.or_empty(1), new.or_empty(2), new.or_empty(3))
+            );
+            events.push(bytes);
+        }
+        assert_eq!(
+            closed_window(
+                &hourly_policy(PolicyRawEventKind::Smb, Measure::Count),
+                &events
+            ),
+            [4.0, 0.0, 0.0, 0.0],
+            "{new:?}"
+        );
+    }
+}
+
+#[test]
+fn dce_rpc_records_of_one_pipe_each_count_with_filled_or_unknown_metadata() {
+    for new in NewFields::ALL {
+        let bytes = network_record(
+            PolicyRawEventKind::DceRpc,
+            ORIG.parse().unwrap(),
+            RESP.parse().unwrap(),
+            new,
+        )
+        .unwrap();
+        let mut rpc: DceRpc = bincode::deserialize(&bytes).unwrap();
+        rpc.origin = capture_origin();
+        let mut events = Vec::new();
+        // A nonzero file ID still identifies a pipe when its name is unknown.
+        for fid in [new.or_empty([1; 16]), [1; 16]] {
+            rpc.fid = fid;
+            let bytes = bincode::serialize(&rpc).unwrap();
+            let Event::DceRpc(decoded) =
+                Event::try_new(RequestStreamRecord::DceRpc, &bytes).unwrap()
+            else {
+                panic!("a DCE/RPC stream decodes as DCE/RPC");
+            };
+            assert_eq!(decoded, rpc);
+            assert_eq!(decoded.pipe, new.or_empty(String::from("srvsvc")));
+            assert_eq!(decoded.session_id, new.or_empty(4));
+            assert_eq!(decoded.fid, fid);
+            assert_eq!(decoded.server_guid, new.or_empty([2; 16]));
+            events.extend([bytes.clone(), bytes]);
+        }
+        assert_eq!(
+            closed_window(
+                &hourly_policy(PolicyRawEventKind::DceRpc, Measure::Count),
+                &events
+            ),
+            [4.0, 0.0, 0.0, 0.0],
+            "{new:?}"
+        );
     }
 }
 
