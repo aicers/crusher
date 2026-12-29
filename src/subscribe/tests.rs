@@ -1,6 +1,6 @@
 mod bundle;
 mod memory_network;
-mod records;
+pub(super) mod records;
 mod regression;
 mod version_handshake;
 

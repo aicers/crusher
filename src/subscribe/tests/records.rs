@@ -49,6 +49,27 @@ const ORIG: &str = "10.1.2.3";
 const RESP: &str = "172.16.5.6";
 const SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// Builds one part of an FTP or NFS connection with all new fields filled.
+pub(in crate::subscribe) fn multipart_record(
+    kind: PolicyRawEventKind,
+    part: u32,
+    orig: IpAddr,
+    resp: IpAddr,
+) -> Vec<u8> {
+    let raw = network_record(kind, orig, resp, NewFields::Filled).unwrap();
+    match Event::try_new(stream_record(kind).unwrap(), &raw).unwrap() {
+        Event::Ftp(mut record) => {
+            record.part = part;
+            bincode::serialize(&record).unwrap()
+        }
+        Event::Nfs(mut record) => {
+            record.part = part;
+            bincode::serialize(&record).unwrap()
+        }
+        _ => panic!("{kind:?} is not FTP or NFS"),
+    }
+}
+
 /// What a test record carries in fields added through giganto-client 0.44.0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum NewFields {
@@ -757,6 +778,30 @@ fn count_adds_one_per_raw_event_of_every_network_kind() {
             let series = closed_window(&hourly_policy(kind, Measure::Count), &events);
             assert_eq!(series, [3.0, 0.0, 0.0, 0.0], "{kind:?} ({new:?})");
         }
+    }
+}
+
+#[test]
+fn ftp_and_nfs_count_only_parts_zero_and_one() {
+    for kind in [PolicyRawEventKind::Ftp, PolicyRawEventKind::Nfs] {
+        let policy = hourly_policy(kind, Measure::Count);
+        for parts in [&[1, 2, 3][..], &[0][..]] {
+            let events: Vec<_> = parts
+                .iter()
+                .map(|part| {
+                    multipart_record(kind, *part, ORIG.parse().unwrap(), RESP.parse().unwrap())
+                })
+                .collect();
+            assert_eq!(
+                closed_window(&policy, &events),
+                [1.0, 0.0, 0.0, 0.0],
+                "{kind:?} {parts:?}"
+            );
+        }
+        let later: Vec<_> = [2, 3]
+            .map(|part| multipart_record(kind, part, ORIG.parse().unwrap(), RESP.parse().unwrap()))
+            .into();
+        assert!(feed(&policy, &later).is_empty(), "{kind:?}");
     }
 }
 

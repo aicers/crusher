@@ -55,6 +55,10 @@ every sensor of the policy has passed the window's end:
   starts, the Data Store first replays the stored events from where the policy
   resumes, then marks the end of the replay, and then sends events as they
   arrive.
+- A policy over FTP or NFS counts connections, each at the time of its first
+  part, however many records the connection has. Later parts do not count, but
+  still move their stream past a window. This applies to live and stored events
+  alike.
 - A sensor's stream passes a window once it delivers an event more than 900
   seconds after the window's end, whether it is replaying or not. Crusher
   waits 900 seconds past the end for a late Sensor batch and clock skew: a
