@@ -376,13 +376,25 @@ async fn main() -> ExitCode {
 }
 
 async fn run_main(args: CmdLineArgs) -> Result<()> {
-    let (mut certs, tls_bytes) = load_tls_material_with_bytes(&args)?;
-    let manager_tls = SharedTlsBytes::new(tls_bytes);
-    let config_reload = Arc::new(Notify::new());
+    let (certs, tls_bytes) = load_tls_material_with_bytes(&args)?;
     let tls_reload = Arc::new(Notify::new());
     let shutdown = Arc::new(Notify::new());
     register_tls_reload_signal_handler(tls_reload.clone());
     register_shutdown_signal_handler(shutdown.clone());
+    run_generations(&args, certs, tls_bytes, tls_reload, shutdown).await
+}
+
+/// Runs one generation after another, each with the current configuration and
+/// TLS material, until a shutdown is requested or an unrecoverable error occurs.
+async fn run_generations(
+    args: &CmdLineArgs,
+    mut certs: Certs,
+    tls_bytes: TlsBytes,
+    tls_reload: Arc<Notify>,
+    shutdown: Arc<Notify>,
+) -> Result<()> {
+    let manager_tls = SharedTlsBytes::new(tls_bytes);
+    let config_reload = Arc::new(Notify::new());
     let mut request_client = request::Client::new(
         args.manager_server.rpc_srv_addr,
         args.manager_server.name.clone(),
@@ -392,7 +404,7 @@ async fn run_main(args: CmdLineArgs) -> Result<()> {
 
     loop {
         let outcome = run(
-            &args,
+            args,
             &certs,
             request_client.clone(),
             config_reload.clone(),
@@ -429,7 +441,7 @@ async fn run_main(args: CmdLineArgs) -> Result<()> {
         };
 
         if should_reload_tls {
-            match load_tls_material_with_bytes(&args) {
+            match load_tls_material_with_bytes(args) {
                 Ok((new_certs, new_bytes)) => {
                     info!("Reloaded Giganto TLS material");
                     certs = new_certs;
@@ -459,6 +471,13 @@ async fn run(
     let (settings, is_local_config) = if let Some(local_config) = args.config.as_deref() {
         (Settings::from_file(local_config)?, true)
     } else {
+        // The fetch below answers any reload signalled before it. Left in
+        // place, the signal would end this generation as soon as it starts.
+        tokio::select! {
+            biased;
+            () = config_reload.notified() => {}
+            () = std::future::ready(()) => {}
+        }
         (
             Settings::from_str(&request_client.get_config().await?)?,
             false,
@@ -484,6 +503,7 @@ async fn run(
     let (policy_handle, actor_task) =
         policy::spawn_policy_actor(settings.last_timestamp_data, &coordinator).await?;
     request_client.set_policy_handle(policy_handle.clone());
+    request_client.set_reload_ends_run(args.is_remote_mode());
 
     // Spawn top-level tasks with tokio::spawn (NOT tracker.spawn).
     // run() explicitly owns these handles and drives them to
