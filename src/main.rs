@@ -136,6 +136,20 @@ fn mark_shutdown_failure(
     }
 }
 
+/// Signals a configuration reload again if the generation it ended failed.
+///
+/// The failure leads to idle mode, which would otherwise wait for another
+/// notice, although the signal for this one is already spent.
+fn keep_config_reload(
+    requested_exit: Option<RunExitReason>,
+    result: &Result<RunExitReason>,
+    config_reload: &Notify,
+) {
+    if requested_exit == Some(RunExitReason::ConfigReload) && result.is_err() {
+        config_reload.notify_one();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ManagerServer {
     pub(crate) name: String,
@@ -587,6 +601,7 @@ async fn run(
     // Clear stale senders so no previous-run channels leak into a
     // subsequent run (e.g. after a config-reload restart).
     clear_ingest_channel().await;
+    keep_config_reload(exit_reason, &result, &config_reload);
     mark_shutdown_failure(exit_reason, result)
 }
 
@@ -1245,6 +1260,29 @@ last_timestamp_data = "{}"
 
         assert!(error.downcast_ref::<ShutdownFailure>().is_none());
         assert!(format!("{error:#}").contains("manager connection failed"));
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_config_reload_is_signalled_again() {
+        let failed = || Err(anyhow::anyhow!("drain failed"));
+        for (exit_reason, result, expected) in [
+            (Some(RunExitReason::ConfigReload), failed(), true),
+            (
+                Some(RunExitReason::ConfigReload),
+                Ok(RunExitReason::ConfigReload),
+                false,
+            ),
+            (Some(RunExitReason::TlsReload), failed(), false),
+            (Some(RunExitReason::Shutdown), failed(), false),
+            (None, failed(), false),
+        ] {
+            let config_reload = Notify::new();
+            keep_config_reload(exit_reason, &result, &config_reload);
+            let signalled = tokio::time::timeout(Duration::ZERO, config_reload.notified())
+                .await
+                .is_ok();
+            assert_eq!(signalled, expected, "{exit_reason:?} with {result:?}");
+        }
     }
 
     #[tokio::test]
