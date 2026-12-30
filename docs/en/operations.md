@@ -45,6 +45,10 @@ a warning, `Waiting for a configuration from the Manager: <reason>`, and waits
 in idle mode. This is normal before the instance is configured: Crusher starts
 as soon as the Manager sends its configuration.
 
+When the Manager reports a changed configuration, Crusher answers the request
+and then reloads. After a lost connection to the Manager, Crusher also asks for
+the configuration again and reloads if it has changed.
+
 ## When a Window Is Written
 
 Crusher writes a policy's time series one window (one period) at a time, once

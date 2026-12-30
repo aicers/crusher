@@ -19,7 +19,7 @@ use review_protocol::{
 };
 use tokio::{
     sync::{Mutex, Notify, watch},
-    time::{Duration, sleep},
+    time::{Duration, sleep, timeout},
 };
 use tracing::{info, warn};
 
@@ -152,6 +152,10 @@ type SharedConnection = Arc<Mutex<ConnectionSlot>>;
 struct ConnectionSlot {
     connection: Option<ManagerConnection>,
     id: u64,
+    /// The ID of the connection the configuration was last requested over. A
+    /// notice sent just before an earlier connection closed may be lost, so a
+    /// newer connection calls for another look at the configuration.
+    config_requested_on: Option<u64>,
 }
 
 /// Keeps the request handle paired with its connection's unique incoming owner.
@@ -231,6 +235,8 @@ pub(crate) struct Client {
     config_reload: Arc<Notify>,
     config_notice: ConfigNotice,
     reload_ends_run: bool,
+    /// The configuration this client fetched, or `None` with a local one.
+    fetched_config: Option<String>,
     status: Status,
     pub(crate) policy_handle: Option<PolicyHandle>,
 }
@@ -250,6 +256,7 @@ impl Client {
             config_reload,
             config_notice: ConfigNotice::new(),
             reload_ends_run: false,
+            fetched_config: None,
             status: Status::Ready,
             policy_handle: None,
         }
@@ -306,6 +313,12 @@ impl Client {
         loop {
             match self.connect_with_id().await {
                 Ok((connection, id)) => {
+                    if self.missed_config_change(&connection.handle, id).await {
+                        info!("The configuration changed while the Manager was disconnected");
+                        self.config_reload.notify_one();
+                        // Wait for the cancellation the reload brings.
+                        std::future::pending::<()>().await;
+                    }
                     if synced != Some(id)
                         && self
                             .sync_time_series_generation_policies(&connection.handle)
@@ -348,6 +361,27 @@ impl Client {
         }
     }
 
+    /// Returns whether the Manager's configuration differs from the fetched one,
+    /// asking only if the connection is newer than the last request for it.
+    ///
+    /// A request that fails or is refused leaves the current configuration in
+    /// use.
+    async fn missed_config_change(&self, connection: &AgentHandle, id: u64) -> bool {
+        let Some(current) = self.fetched_config.as_deref() else {
+            return false;
+        };
+        if self.connection.lock().await.config_requested_on.replace(id) == Some(id) {
+            return false;
+        }
+        match connection.get_config().await {
+            Ok(config) => config != current,
+            Err(e) => {
+                warn!("Failed to check the configuration after a reconnect: {e}");
+                false
+            }
+        }
+    }
+
     /// Serves one stream and returns whether it led to a configuration reload.
     ///
     /// The Manager ends its side of the stream once it has received the answer,
@@ -384,6 +418,7 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     async fn connect(&self) -> Result<AgentHandle> {
         self.connect_with_id()
             .await
@@ -466,8 +501,15 @@ impl Client {
     /// another error if the Manager cannot be reached or the request fails.
     pub(crate) async fn get_config(&mut self) -> Result<String> {
         info!("Fetching a configuration");
-        let connection = self.connect().await?;
-        connection.get_config().await.map_err(classify_config_error)
+        let (connection, id) = self.connect_with_id().await?;
+        self.connection.lock().await.config_requested_on = Some(id);
+        let config = connection
+            .handle
+            .get_config()
+            .await
+            .map_err(classify_config_error)?;
+        self.fetched_config = Some(config.clone());
+        Ok(config)
     }
 
     /// Enters the idle mode when a recoverable error occurs.
@@ -558,11 +600,25 @@ impl Client {
     }
 
     async fn try_connect(&mut self, health_check: bool) -> Result<()> {
-        let (connection, _) = self.connect_with_id().await?;
+        let (connection, id) = self.connect_with_id().await?;
         if health_check {
             return Ok(());
         }
-        let stream = connection.incoming.lock().await.accept().await?;
+        let requested_on = self.connection.lock().await.config_requested_on;
+        let mut incoming = connection.incoming.lock().await;
+        let stream = if requested_on.is_some_and(|requested_on| requested_on != id) {
+            // A notice may have been lost with the earlier connection, so end
+            // idle mode for another fetch. The wait keeps a Manager that closes
+            // every connection from causing a tight loop.
+            let wait = Duration::from_secs(SERVER_RETRY_INTERVAL);
+            match timeout(wait, incoming.accept()).await {
+                Ok(stream) => stream?,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            incoming.accept().await?
+        };
+        drop(incoming);
         let notice = ConfigNotice::new();
         let mut idle_mode_handler = IdleModeHandler {
             config_notice: notice.clone(),
@@ -691,6 +747,7 @@ mod tests {
             config_reload,
             config_notice: ConfigNotice::new(),
             reload_ends_run: false,
+            fetched_config: None,
             status: Status::Ready,
             policy_handle: Some(policy_handle.clone()),
         };
@@ -2865,6 +2922,7 @@ log_path = "/tmp/crusher.log"
                 Mode::Idle => Err("001.crusher unregistered".to_string()),
                 Mode::Working => Ok(format!(
                     r#"
+# version {version}
 giganto_name = "localhost"
 giganto_ingest_srv_addr = "[::1]:9"
 giganto_publish_srv_addr = "[::1]:9"
@@ -2935,6 +2993,13 @@ last_timestamp_data = "{}"
                 main_loop,
             };
             generations.wait_for_fetches(1).await;
+            if matches!(mode, Mode::Working) {
+                // Answered only once Crusher works with the configuration.
+                connection
+                    .send_time_series_generation_policies(&[])
+                    .await
+                    .unwrap();
+            }
             (generations, connection)
         }
 
@@ -3069,6 +3134,63 @@ last_timestamp_data = "{}"
             generations.wait_for_fetches(fetches + 1).await;
             replacement.send_config_update_cmd().await.unwrap();
             drop(command);
+            generations.stop().await;
+        })
+        .await;
+    }
+
+    /// The notice is lost with its connection, so Crusher never gets to serve it.
+    #[rstest::rstest]
+    #[case(Mode::Idle)]
+    #[case(Mode::Working)]
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn config_change_survives_a_notice_lost_to_a_close(#[case] mode: Mode) {
+        in_time(async {
+            let (mut generations, server) = Generations::start(mode).await;
+            generations.version.store(1, Ordering::SeqCst);
+            let mut command = Box::pin(server.send_config_update_cmd());
+            std::future::poll_fn(|cx| {
+                assert!(command.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            server.close(ApplicationCode::default(), b"closed with the notice");
+            generations
+                .served
+                .wait_for(|served| served.1 == 1)
+                .await
+                .unwrap();
+
+            // The new connection takes notices as usual.
+            let replacement = generations.manager.connected.recv().await.unwrap();
+            generations.version.store(2, Ordering::SeqCst);
+            replacement.send_config_update_cmd().await.unwrap();
+            generations
+                .served
+                .wait_for(|served| served.1 == 2)
+                .await
+                .unwrap();
+            drop(command);
+            generations.stop().await;
+        })
+        .await;
+    }
+
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reconnect_with_an_unchanged_configuration_does_not_reload() {
+        in_time(async {
+            let (mut generations, server) = Generations::start(Mode::Working).await;
+            server.close(ApplicationCode::default(), b"closed without a notice");
+            let replacement = generations.manager.connected.recv().await.unwrap();
+            generations.wait_for_fetches(2).await;
+            // Served only after the check, by the generation that made it.
+            replacement
+                .send_time_series_generation_policies(&[])
+                .await
+                .unwrap();
+            assert_eq!(generations.fetches(), 2);
             generations.stop().await;
         })
         .await;
