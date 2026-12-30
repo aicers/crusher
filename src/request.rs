@@ -3023,6 +3023,9 @@ last_timestamp_data = "{}"
 
     /// Sends a request and returns once its answer has arrived, without reading
     /// it: the Manager neither takes the answer nor ends the stream.
+    ///
+    /// The callers run on a single thread, where no answer can arrive during the
+    /// first poll.
     async fn send_without_reading_the_answer<F: Future + Unpin>(command: &mut F) {
         let mut sent = false;
         std::future::poll_fn(|cx| {
@@ -3096,7 +3099,7 @@ last_timestamp_data = "{}"
     #[case(Mode::Idle)]
     #[case(Mode::Working)]
     #[serial_test::serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn config_reload_does_not_wait_for_a_silent_manager(#[case] mode: Mode) {
         in_time(async {
             let (mut generations, server) = Generations::start(mode).await;
@@ -3120,7 +3123,7 @@ last_timestamp_data = "{}"
     #[case(Mode::Idle)]
     #[case(Mode::Working)]
     #[serial_test::serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn config_reload_survives_a_manager_closing_after_its_notice(#[case] mode: Mode) {
         in_time(async {
             let (mut generations, server) = Generations::start(mode).await;
@@ -3140,11 +3143,12 @@ last_timestamp_data = "{}"
     }
 
     /// The notice is lost with its connection, so Crusher never gets to serve it.
+    /// On a single thread nothing is sent between the notice and the close.
     #[rstest::rstest]
     #[case(Mode::Idle)]
     #[case(Mode::Working)]
     #[serial_test::serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn config_change_survives_a_notice_lost_to_a_close(#[case] mode: Mode) {
         in_time(async {
             let (mut generations, server) = Generations::start(mode).await;
@@ -3200,7 +3204,7 @@ last_timestamp_data = "{}"
     #[case(Mode::Idle)]
     #[case(Mode::Working)]
     #[serial_test::serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn tls_reload_and_shutdown_do_not_wait_for_a_notice(#[case] mode: Mode) {
         in_time(async {
             let (mut generations, server) = Generations::start(mode).await;
