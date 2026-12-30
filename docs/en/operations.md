@@ -47,7 +47,8 @@ as soon as the Manager sends its configuration.
 
 When the Manager reports a changed configuration, Crusher answers the request
 and then reloads. After a lost connection to the Manager, Crusher also asks for
-the configuration again and reloads if it has changed.
+the configuration again and reloads if it has changed. If that request fails, it
+is repeated until the Manager answers.
 
 ## When a Window Is Written
 

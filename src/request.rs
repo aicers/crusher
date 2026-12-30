@@ -152,10 +152,12 @@ type SharedConnection = Arc<Mutex<ConnectionSlot>>;
 struct ConnectionSlot {
     connection: Option<ManagerConnection>,
     id: u64,
-    /// The ID of the connection the configuration was last requested over. A
-    /// notice sent just before an earlier connection closed may be lost, so a
-    /// newer connection calls for another look at the configuration.
-    config_requested_on: Option<u64>,
+    /// The ID of the connection over which the Manager answered the latest
+    /// request for the configuration, or `None` while that request is
+    /// unanswered. A notice sent just before an earlier connection closed may be
+    /// lost, so a newer connection calls for another look at the configuration,
+    /// and so does a request that failed.
+    config_answered_on: Option<u64>,
 }
 
 /// Keeps the request handle paired with its connection's unique incoming owner.
@@ -313,12 +315,25 @@ impl Client {
         loop {
             match self.connect_with_id().await {
                 Ok((connection, id)) => {
-                    if self.missed_config_change(&connection.handle, id).await {
-                        info!("The configuration changed while the Manager was disconnected");
-                        self.config_reload.notify_one();
-                        // Wait for the cancellation the reload brings.
-                        std::future::pending::<()>().await;
-                    }
+                    let config_checked = match self
+                        .missed_config_change(&connection.handle, id)
+                        .await
+                    {
+                        Ok(true) => {
+                            info!("The configuration changed while the Manager was disconnected");
+                            self.config_reload.notify_one();
+                            // Wait for the cancellation the reload brings.
+                            std::future::pending::<()>().await;
+                            true
+                        }
+                        Ok(false) => true,
+                        Err(e) => {
+                            warn!(
+                                "Failed to check the configuration after a reconnect, retrying: {e}"
+                            );
+                            false
+                        }
+                    };
                     if synced != Some(id)
                         && self
                             .sync_time_series_generation_policies(&connection.handle)
@@ -327,7 +342,11 @@ impl Client {
                         synced = Some(id);
                     }
                     // The incoming guard intentionally spans acceptance and command handling.
-                    match connection.incoming.lock().await.accept().await {
+                    let mut incoming = connection.incoming.lock().await;
+                    let Some(accepted) = accept_stream(&mut incoming, config_checked).await else {
+                        continue;
+                    };
+                    match accepted {
                         Ok(stream) => {
                             if self.serve_stream(stream).await? && self.reload_ends_run {
                                 // Wait for the cancellation the reload brings.
@@ -362,24 +381,49 @@ impl Client {
     }
 
     /// Returns whether the Manager's configuration differs from the fetched one,
-    /// asking only if the connection is newer than the last request for it.
+    /// asking only if the Manager has not answered a request for it over this
+    /// connection yet.
     ///
-    /// A request that fails or is refused leaves the current configuration in
-    /// use.
-    async fn missed_config_change(&self, connection: &AgentHandle, id: u64) -> bool {
+    /// A refusal leaves the current configuration in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request was not answered. The check is then still
+    /// due, and the next call repeats it.
+    async fn missed_config_change(
+        &self,
+        connection: &AgentHandle,
+        id: u64,
+    ) -> std::result::Result<bool, SessionError> {
         let Some(current) = self.fetched_config.as_deref() else {
-            return false;
+            return Ok(false);
         };
-        if self.connection.lock().await.config_requested_on.replace(id) == Some(id) {
-            return false;
+        if self.connection.lock().await.config_answered_on == Some(id) {
+            return Ok(false);
         }
-        match connection.get_config().await {
-            Ok(config) => config != current,
-            Err(e) => {
-                warn!("Failed to check the configuration after a reconnect: {e}");
-                false
+        match self.request_config(connection, id).await {
+            Ok(config) => Ok(config != current),
+            Err(SessionError::RemoteRejection(reason)) => {
+                warn!("The Manager supplied no configuration after a reconnect: {reason}");
+                Ok(false)
             }
+            Err(e) => Err(e),
         }
+    }
+
+    /// Requests the configuration and records whether the Manager answered.
+    /// A refusal is an answer, too.
+    async fn request_config(
+        &self,
+        connection: &AgentHandle,
+        id: u64,
+    ) -> std::result::Result<String, SessionError> {
+        self.connection.lock().await.config_answered_on = None;
+        let result = connection.get_config().await;
+        if matches!(result, Ok(_) | Err(SessionError::RemoteRejection(_))) {
+            self.connection.lock().await.config_answered_on = Some(id);
+        }
+        result
     }
 
     /// Serves one stream and returns whether it led to a configuration reload.
@@ -502,10 +546,8 @@ impl Client {
     pub(crate) async fn get_config(&mut self) -> Result<String> {
         info!("Fetching a configuration");
         let (connection, id) = self.connect_with_id().await?;
-        self.connection.lock().await.config_requested_on = Some(id);
-        let config = connection
-            .handle
-            .get_config()
+        let config = self
+            .request_config(&connection.handle, id)
             .await
             .map_err(classify_config_error)?;
         self.fetched_config = Some(config.clone());
@@ -604,20 +646,15 @@ impl Client {
         if health_check {
             return Ok(());
         }
-        let requested_on = self.connection.lock().await.config_requested_on;
+        // Without an answer over this connection, a notice may have been lost
+        // with an earlier one, or the latest fetch failed. Either way, end idle
+        // mode for another fetch.
+        let config_answered = self.connection.lock().await.config_answered_on == Some(id);
         let mut incoming = connection.incoming.lock().await;
-        let stream = if requested_on.is_some_and(|requested_on| requested_on != id) {
-            // A notice may have been lost with the earlier connection, so end
-            // idle mode for another fetch. The wait keeps a Manager that closes
-            // every connection from causing a tight loop.
-            let wait = Duration::from_secs(SERVER_RETRY_INTERVAL);
-            match timeout(wait, incoming.accept()).await {
-                Ok(stream) => stream?,
-                Err(_) => return Ok(()),
-            }
-        } else {
-            incoming.accept().await?
+        let Some(accepted) = accept_stream(&mut incoming, config_answered).await else {
+            return Ok(());
         };
+        let stream = accepted?;
         drop(incoming);
         let notice = ConfigNotice::new();
         let mut idle_mode_handler = IdleModeHandler {
@@ -639,6 +676,23 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// Accepts the next stream. If the configuration still has to be requested,
+/// returns `None` when no stream arrives within [`SERVER_RETRY_INTERVAL`], so
+/// that the caller can request it.
+///
+/// The wait keeps a Manager that fails every request, or closes every
+/// connection, from causing a tight loop.
+async fn accept_stream(
+    incoming: &mut AgentIncoming,
+    config_answered: bool,
+) -> Option<std::result::Result<AgentRequestStream, SessionError>> {
+    if config_answered {
+        return Some(incoming.accept().await);
+    }
+    let wait = Duration::from_secs(SERVER_RETRY_INTERVAL);
+    timeout(wait, incoming.accept()).await.ok()
 }
 
 async fn run_until_cancelled<F>(coordinator: CancellationCoordinator, incoming: F) -> Result<()>
@@ -1786,6 +1840,15 @@ log_path = "/tmp/crusher.log"
         where
             H: review_protocol::server::Handler + Send + Sync + 'static,
         {
+            Self::spawn_with_reset(certs, handler, Arc::new(Notify::new()))
+        }
+
+        /// Like `spawn`, but each signal of `reset` drops the request stream
+        /// being served, which resets it and leaves the connection open.
+        fn spawn_with_reset<H>(certs: &Certs, handler: H, reset: Arc<Notify>) -> Self
+        where
+            H: review_protocol::server::Handler + Send + Sync + 'static,
+        {
             let server_endpoint = test_manager::listener(
                 create_test_server_config(certs),
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
@@ -1802,6 +1865,7 @@ log_path = "/tmp/crusher.log"
                     let handler = handler.clone();
                     let latest_conn = latest_conn_for_task.clone();
                     let connected_send = connected_send.clone();
+                    let reset = reset.clone();
                     connections.spawn(async move {
                         let Ok((connection, mut incoming)) = test_manager::accept(conn).await
                         else {
@@ -1813,7 +1877,10 @@ log_path = "/tmp/crusher.log"
                             .await
                             .expect("connection receiver retained");
                         while let Ok(ServerStream::Requests(stream)) = incoming.accept().await {
-                            let _ = stream.run(handler.clone()).await;
+                            tokio::select! {
+                                _ = stream.run(handler.clone()) => {}
+                                () = reset.notified() => {}
+                            }
                         }
                     });
                 }
@@ -2910,11 +2977,21 @@ log_path = "/tmp/crusher.log"
         version: Arc<AtomicUsize>,
         /// The number of fetches and the version the latest one was given.
         served: watch::Sender<(usize, usize)>,
+        /// The number of coming fetches to reset instead of answering.
+        resets_due: Arc<AtomicUsize>,
+        reset: Arc<Notify>,
     }
 
     #[async_trait::async_trait]
     impl review_protocol::server::Handler for VersionedConfigHandler {
         async fn get_config(&self, _peer: &str) -> Result<String, String> {
+            // Crusher sends one fetch at a time, so nothing else changes the count.
+            let due = self.resets_due.load(Ordering::SeqCst);
+            if due > 0 {
+                self.resets_due.store(due - 1, Ordering::SeqCst);
+                self.reset.notify_one();
+                std::future::pending::<()>().await;
+            }
             let version = self.version.load(Ordering::SeqCst);
             self.served
                 .send_modify(|served| *served = (served.0 + 1, version));
@@ -2947,6 +3024,7 @@ last_timestamp_data = "{}"
         manager: ManagerTask,
         version: Arc<AtomicUsize>,
         served: watch::Receiver<(usize, usize)>,
+        resets_due: Arc<AtomicUsize>,
         tls_reload: Arc<Notify>,
         shutdown: Arc<Notify>,
         main_loop: tokio::task::JoinHandle<Result<()>>,
@@ -2959,14 +3037,19 @@ last_timestamp_data = "{}"
             let (cert, key, roots, certs) = load_test_certs();
             let version = Arc::new(AtomicUsize::new(0));
             let (served_send, served) = watch::channel((0, 0));
-            let manager = ManagerTask::spawn(
+            let resets_due = Arc::new(AtomicUsize::new(0));
+            let reset = Arc::new(Notify::new());
+            let manager = ManagerTask::spawn_with_reset(
                 &certs,
                 VersionedConfigHandler {
                     mode,
                     checkpoint: dir.path().join("time_data.json"),
                     version: version.clone(),
                     served: served_send,
+                    resets_due: resets_due.clone(),
+                    reset: reset.clone(),
                 },
+                reset,
             );
             let args = crate::CmdLineArgs {
                 config: None,
@@ -2988,6 +3071,7 @@ last_timestamp_data = "{}"
                 manager,
                 version,
                 served,
+                resets_due,
                 tls_reload,
                 shutdown,
                 main_loop,
@@ -3177,6 +3261,105 @@ last_timestamp_data = "{}"
                 .unwrap();
             drop(command);
             generations.stop().await;
+        })
+        .await;
+    }
+
+    /// The notice is lost with its connection, and the first requests for the
+    /// configuration over the new one fail although that connection stays open.
+    #[rstest::rstest]
+    #[case(Mode::Idle)]
+    #[case(Mode::Working)]
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn config_change_survives_failed_requests_after_a_reconnect(#[case] mode: Mode) {
+        in_time(async {
+            let (mut generations, server) = Generations::start(mode).await;
+            generations.version.store(1, Ordering::SeqCst);
+            generations.resets_due.store(2, Ordering::SeqCst);
+            server.close(ApplicationCode::default(), b"closed with the notice");
+            let replacement = generations.manager.connected.recv().await.unwrap();
+
+            // No further notice is sent.
+            generations
+                .served
+                .wait_for(|served| served.1 == 1)
+                .await
+                .unwrap();
+            assert_eq!(generations.resets_due.load(Ordering::SeqCst), 0);
+            assert!(replacement.close_reason().is_none());
+            assert!(generations.manager.connected.is_empty());
+            generations.stop().await;
+        })
+        .await;
+    }
+
+    /// Runs the request handler without the main loop, whose own fetch after a
+    /// failed run would hide a check that is not repeated.
+    #[tokio::test]
+    async fn failed_check_after_a_reconnect_is_repeated_on_the_same_connection() {
+        in_time(async {
+            let (_, _, _, certs) = load_test_certs();
+            let dir = tempfile::tempdir().unwrap();
+            let version = Arc::new(AtomicUsize::new(0));
+            let resets_due = Arc::new(AtomicUsize::new(0));
+            let reset = Arc::new(Notify::new());
+            let (served, _) = watch::channel((0, 0));
+            let manager = ManagerTask::spawn_with_reset(
+                &certs,
+                VersionedConfigHandler {
+                    mode: Mode::Working,
+                    checkpoint: dir.path().join("time_data.json"),
+                    version: version.clone(),
+                    served,
+                    resets_due: resets_due.clone(),
+                    reset: reset.clone(),
+                },
+                reset,
+            );
+            let config_reload = Arc::new(Notify::new());
+            let mut client = session_test_client(manager.addr, config_reload.clone());
+            client.get_config().await.unwrap();
+            let first = manager.connected.recv().await.unwrap();
+
+            version.store(1, Ordering::SeqCst);
+            resets_due.store(2, Ordering::SeqCst);
+            first.close(ApplicationCode::default(), b"closed with the notice");
+            let coordinator = CancellationCoordinator::new();
+            let run_coordinator = coordinator.clone();
+            let run = tokio::spawn(async move { client.run(run_coordinator).await });
+
+            config_reload.notified().await;
+            assert_eq!(resets_due.load(Ordering::SeqCst), 0);
+            let replacement = manager.connected.recv().await.unwrap();
+            assert!(replacement.close_reason().is_none());
+            assert!(manager.connected.is_empty());
+            coordinator.request_cancellation("test shutdown");
+            run.await.unwrap().unwrap();
+            manager.handle.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn idle_mode_ends_for_another_fetch_while_a_request_is_unanswered() {
+        in_time(async {
+            let (_, _, _, certs) = load_test_certs();
+            let manager = ScriptedManager::spawn(&certs, Vec::new());
+            let mut client = session_test_client(manager.addr, Arc::new(Notify::new()));
+            client.connect().await.unwrap();
+            assert_eq!(client.connection.lock().await.config_answered_on, None);
+            let (tls_reload, shutdown) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let reason = client.enter_idle_mode(false, tls_reload, shutdown).await;
+            assert_eq!(reason, IdleExitReason::Resumed);
+
+            // A refusal is an answer, so idle mode would now wait for a notice.
+            let error = client.get_config().await.unwrap_err();
+            assert!(error.downcast_ref::<ConfigUnavailable>().is_some());
+            let slot = client.connection.lock().await;
+            assert_eq!(slot.config_answered_on, Some(slot.id));
+            drop(slot);
+            manager.handle.abort();
         })
         .await;
     }
