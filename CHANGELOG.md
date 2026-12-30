@@ -4,6 +4,18 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0](https://github.com/aicers/crusher/compare/0.17.0...0.18.0) - 2026-12-30
+
+### Fixed
+
+- answer a configuration change notice before reloading ([#500](https://github.com/aicers/crusher/pull/500))
+- count FTP and NFS connections at their first part ([#497](https://github.com/aicers/crusher/pull/497))
+
+### Other
+
+- *(deps)* update Cargo.lock ([#502](https://github.com/aicers/crusher/pull/502))
+- [**breaking**] verify SMB and DCE/RPC event counts ([#498](https://github.com/aicers/crusher/pull/498))
+
 ## [0.17.0](https://github.com/aicers/crusher/compare/0.16.0...0.17.0) - 2026-12-29
 
 ### Added
