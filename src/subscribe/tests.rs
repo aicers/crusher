@@ -1519,6 +1519,13 @@ fn gen_conn() -> Conn {
     }
 }
 
+#[test]
+fn connection_controls_may_end_only_after_a_cancellation() {
+    assert!(controls_exit_result(Ok(((), ())), true).is_ok());
+    assert!(controls_exit_result(Ok(((), ())), false).is_err());
+    assert!(controls_exit_result(Err(anyhow::anyhow!("failed")), true).is_err());
+}
+
 #[serial]
 #[tokio::test]
 async fn time_series_generation_policy_flow_with_fake_giganto_server() {

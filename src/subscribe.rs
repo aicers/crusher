@@ -632,13 +632,9 @@ impl Client {
             }
             controls = &mut connection_controls => {
                 controls_completed = true;
+                let result = controls_exit_result(controls, coordinator.is_cancelled());
                 coordinator.request_cancellation("data store connection control exit");
-                match controls {
-                    Ok(_) => Err(anyhow::anyhow!(
-                        "Data store connection controls ended unexpectedly"
-                    )),
-                    Err(e) => Err(e).context("Data store's connection error occurred"),
-                }
+                result
             }
             actor = &mut actor_task => {
                 actor_completed = true;
@@ -726,6 +722,21 @@ impl Client {
             self.endpoint.close(0u32.into(), &[]);
         }
         result
+    }
+}
+
+/// Returns what the end of the connection controls means for the run.
+///
+/// A cancellation requested between the run's look at it and its poll of the
+/// controls ends them first. `cancelled` tells that expected end from an
+/// unexpected one.
+fn controls_exit_result(controls: Result<((), ())>, cancelled: bool) -> Result<()> {
+    match controls {
+        Ok(_) if cancelled => Ok(()),
+        Ok(_) => Err(anyhow::anyhow!(
+            "Data store connection controls ended unexpectedly"
+        )),
+        Err(e) => Err(e).context("Data store's connection error occurred"),
     }
 }
 
